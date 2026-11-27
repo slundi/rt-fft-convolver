@@ -1,8 +1,24 @@
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, FftError, RealFftPlanner, RealToComplex};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::utils::denormals::flush_non_finite;
+
+/// The process-wide FFT planner.
+///
+/// realfft caches every plan it builds by length and hands out `Arc` clones;
+/// plans are immutable and thread-safe.  Sharing one planner means every
+/// `FftHandler` of a given size — the 2–4 paths of a stereo / true-stereo
+/// convolver, every plugin instance in the host process — reuses one set of
+/// twiddle tables instead of re-planning: faster IR loads, less memory.
+/// The cache only grows with the number of distinct sizes, which is small.
+///
+/// Locked only by [`FftHandler::new`], never by the transforms, so the audio
+/// thread never touches it.
+fn shared_planner() -> &'static Mutex<RealFftPlanner<f32>> {
+    static PLANNER: OnceLock<Mutex<RealFftPlanner<f32>>> = OnceLock::new();
+    PLANNER.get_or_init(|| Mutex::new(RealFftPlanner::new()))
+}
 
 /// Wrapper around `realfft` for forward (real→complex) and inverse
 /// (complex→real) FFTs.
@@ -40,6 +56,12 @@ pub struct FftHandler {
 impl FftHandler {
     /// Create a new `FftHandler` for transforms of `size` real samples.
     ///
+    /// The plans come from a process-wide cache, so only the first handler
+    /// of each size pays for planning; scratch buffers stay per handler.
+    ///
+    /// **Allocates and briefly locks the plan cache** — call from a
+    /// non-real-time thread.
+    ///
     /// # Panics
     /// Panics if `size == 0` or `size` is odd — realfft requires an even
     /// transform length so the spectrum has an integral Nyquist bin.
@@ -50,9 +72,18 @@ impl FftHandler {
             "FFT size must be even for realfft (got {size})"
         );
 
-        let mut planner = RealFftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(size);
-        let ifft = planner.plan_fft_inverse(size);
+        let (fft, ifft) = {
+            // A poisoned lock still guards a valid cache — planning is a pure
+            // computation that cannot leave it half-updated — so recover it
+            // rather than propagate a panic.
+            let mut planner = shared_planner()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                planner.plan_fft_forward(size),
+                planner.plan_fft_inverse(size),
+            )
+        };
 
         // Pre-allocate scratch large enough for both directions.
         let scratch_len = fft.get_scratch_len().max(ifft.get_scratch_len());
@@ -449,5 +480,85 @@ mod tests {
         let mut flushed = vec![0.0f32; n];
         handler.inverse(&mut spectrum, &mut flushed);
         assert!(flushed.iter().all(|sample| sample.is_finite()));
+    }
+
+    // ── Shared plans ─────────────────────────────────────────────────────────
+
+    /// Handlers of the same size reuse one forward and one inverse plan.
+    #[test]
+    fn same_size_handlers_share_plans() {
+        let first = FftHandler::new(96);
+        let second = FftHandler::new(96);
+        assert!(
+            Arc::ptr_eq(&first.fft, &second.fft),
+            "forward plan not shared"
+        );
+        assert!(
+            Arc::ptr_eq(&first.ifft, &second.ifft),
+            "inverse plan not shared"
+        );
+    }
+
+    /// Different sizes get their own plans, and each still transforms
+    /// correctly.
+    #[test]
+    fn different_sizes_get_distinct_plans() {
+        let mut small = FftHandler::new(32);
+        let mut large = FftHandler::new(64);
+        assert!(!Arc::ptr_eq(&small.fft, &large.fft));
+        for handler in [&mut small, &mut large] {
+            let n = handler.size();
+            let signal: Vec<f32> = (0..n).map(|i| (i as f32 * 0.4).sin()).collect();
+            let mut spectrum = vec![Complex::default(); handler.spectrum_size()];
+            handler.forward(&signal, &mut spectrum);
+            let mut back = vec![0.0f32; n];
+            handler.inverse(&mut spectrum, &mut back);
+            for (got, want) in back.iter().zip(&signal) {
+                assert!((got - want).abs() < EPSILON, "size {n}: {got} != {want}");
+            }
+        }
+    }
+
+    /// Only the plans are shared: scratch and input buffers stay per handler,
+    /// so interleaving two handlers gives the same results as using one.
+    #[test]
+    fn shared_plans_keep_per_handler_state() {
+        let n = 128;
+        let mut first = FftHandler::new(n);
+        let mut second = FftHandler::new(n);
+        let signal_a: Vec<f32> = (0..n).map(|i| (i as f32 * 0.13).sin()).collect();
+        let signal_b: Vec<f32> = (0..n).map(|i| (i as f32 * 0.71).cos()).collect();
+
+        let mut spec_a = vec![Complex::default(); n / 2 + 1];
+        let mut spec_b = vec![Complex::default(); n / 2 + 1];
+        first.forward(&signal_a, &mut spec_a);
+        second.forward(&signal_b, &mut spec_b);
+
+        let mut alone = FftHandler::new(n);
+        let mut expect_a = vec![Complex::default(); n / 2 + 1];
+        let mut expect_b = vec![Complex::default(); n / 2 + 1];
+        alone.forward(&signal_a, &mut expect_a);
+        alone.forward(&signal_b, &mut expect_b);
+        assert_eq!(spec_a, expect_a);
+        assert_eq!(spec_b, expect_b);
+    }
+
+    /// Handlers built concurrently on several threads all end up with the
+    /// same cached plan (the cache lock serialises planning).
+    #[test]
+    fn concurrent_construction_shares_one_plan() {
+        let handlers: Vec<FftHandler> = std::thread::scope(|scope| {
+            let spawned: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| FftHandler::new(1536)))
+                .collect();
+            spawned
+                .into_iter()
+                .map(|handle| handle.join().expect("builder thread"))
+                .collect()
+        });
+        for handler in &handlers[1..] {
+            assert!(Arc::ptr_eq(&handlers[0].fft, &handler.fft));
+            assert!(Arc::ptr_eq(&handlers[0].ifft, &handler.ifft));
+        }
     }
 }

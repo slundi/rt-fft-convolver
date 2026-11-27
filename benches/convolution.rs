@@ -24,8 +24,8 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use rustfft::num_complex::Complex;
 
 use rt_fft_convolver::{
-    DirectConvolver, FreqDomainDelayLine, LEVEL_RATIO, NonUniformPartitionEngine, SplitSpectrum,
-    UniformPartitionEngine,
+    DirectConvolver, FftHandler, FreqDomainDelayLine, LEVEL_RATIO, NonUniformPartitionEngine,
+    SplitSpectrum, TrueStereoConvolver, UniformPartitionEngine,
 };
 
 /// Deterministic pseudo-random-ish IR tail of `len` taps (a decaying,
@@ -177,11 +177,29 @@ fn bench_reverb_partitioning(c: &mut Criterion) {
     group.finish();
 }
 
+/// Off-RT construction cost: what a slot activation pays before the audio
+/// thread can switch.  A true-stereo reverb builds four engines whose FFT
+/// sizes are identical, so plan sharing shows up here.
+fn bench_construction(c: &mut Criterion) {
+    const BLOCK_SIZE: usize = 512;
+
+    let mut group = c.benchmark_group("construct");
+    let ir = make_ir(2 * 48_000);
+    group.bench_function("true_stereo_2s", |b| {
+        b.iter(|| TrueStereoConvolver::new(&ir, &ir, &ir, &ir, black_box(BLOCK_SIZE)));
+    });
+    group.bench_function("fft_handler_16384", |b| {
+        b.iter(|| FftHandler::new(black_box(16_384)));
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_partition_process,
     bench_fdl_accumulate,
     bench_direct_head,
-    bench_reverb_partitioning
+    bench_reverb_partitioning,
+    bench_construction
 );
 criterion_main!(benches);
