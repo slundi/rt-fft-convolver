@@ -236,7 +236,9 @@ mod tests {
             hidden_size,
         )
         .expect("LstmCell::new");
-        PreparedModel::Lstm(LstmModel::new(vec![cell], vec![0.0f32; hidden_size], 0.0))
+        PreparedModel::Lstm(
+            LstmModel::new(vec![cell], vec![0.0f32; hidden_size], 0.0).expect("LstmModel::new"),
+        )
     }
 
     /// A fresh bank has all slots empty and slot 0 active with no pending

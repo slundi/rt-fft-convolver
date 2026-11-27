@@ -41,6 +41,38 @@ pub enum ModelError {
         got: usize,
     },
 
+    /// A model was assembled without any layers / blocks.
+    #[error("{architecture} model needs at least one layer")]
+    NoLayers {
+        /// The architecture being assembled (`"LSTM"`, `"WaveNet"`).
+        architecture: &'static str,
+    },
+
+    /// A layer in a stack does not accept the width the previous stage
+    /// produces (the raw sample for the first LSTM layer, the previous
+    /// layer's hidden size, or the shared WaveNet channel count).
+    #[error("layer {layer}: expected input width {expected}, got {got}")]
+    LayerWidthMismatch {
+        /// Position of the offending layer / block in its stack.
+        layer: usize,
+        /// Width the previous stage produces.
+        expected: usize,
+        /// Width the layer was built for.
+        got: usize,
+    },
+
+    /// A vector connecting two stages (head, lift-in, project-out, or a
+    /// block's conv) has the wrong length.
+    #[error("{what}: expected length {expected}, got {got}")]
+    WidthMismatch {
+        /// Which tensor is wrong.
+        what: &'static str,
+        /// Length the surrounding stages require.
+        expected: usize,
+        /// Length supplied.
+        got: usize,
+    },
+
     /// A conv1d layer was configured with a non-positive kernel size or
     /// dilation.
     #[error("conv1d configuration invalid: kernel_size={kernel_size}, dilation={dilation}")]

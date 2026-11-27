@@ -27,8 +27,17 @@
 //! Both [`process_sample`](PreparedModel::process_sample) and
 //! [`reset`](PreparedModel::reset) are allocation-free.  A future
 //! [`slot_bank`](crate::slot_bank) layer handles model *swap* off-thread.
+//!
+//! # Validation
+//!
+//! Model files are untrusted input, so every constructor checks the shapes
+//! the render path relies on and returns a [`ModelError`] instead of
+//! building a model whose `process_sample` would slice out of bounds on the
+//! audio thread (and abort the host under `panic = "abort"`).  A
+//! successfully constructed model never panics while rendering.
 
 use crate::conv1d::Conv1d;
+use crate::error::ModelError;
 use crate::lstm::LstmCell;
 use crate::metadata::ModelMetadata;
 
@@ -60,29 +69,61 @@ pub struct LstmModel {
 impl LstmModel {
     /// Construct a stacked LSTM amp model.
     ///
-    /// `layers` must be non-empty.  The final layer's hidden width must
-    /// match `head_weights.len()`.  For NAM/Proteus models the input to
-    /// the *first* layer is a single audio sample, so
-    /// `layers[0].input_size() == 1`.
-    pub fn new(layers: Vec<LstmCell>, head_weights: Vec<f32>, head_bias: f32) -> Self {
-        debug_assert!(!layers.is_empty(), "LstmModel: layers must be non-empty");
-        debug_assert_eq!(
-            layers.last().expect("at least one layer").hidden_size(),
-            head_weights.len(),
-            "LstmModel: head_weights.len() must equal final layer hidden size"
-        );
-        Self {
+    /// `layers` must be non-empty.  The input to the *first* layer is a
+    /// single audio sample, so `layers[0].input_size() == 1`; each further
+    /// layer's input size must equal the previous layer's hidden size; and
+    /// `head_weights.len()` must equal the final layer's hidden size.
+    ///
+    /// **Not** real-time safe.
+    ///
+    /// # Errors
+    ///
+    /// - [`ModelError::NoLayers`] if `layers` is empty.
+    /// - [`ModelError::LayerWidthMismatch`] if a layer's input size does not
+    ///   match what feeds it.
+    /// - [`ModelError::WidthMismatch`] if the head length is wrong.
+    pub fn new(
+        layers: Vec<LstmCell>,
+        head_weights: Vec<f32>,
+        head_bias: f32,
+    ) -> Result<Self, ModelError> {
+        if layers.is_empty() {
+            return Err(ModelError::NoLayers {
+                architecture: "LSTM",
+            });
+        }
+        // Width flowing into each layer: the raw sample, then the previous
+        // layer's hidden state.
+        let mut feeding_width = 1;
+        for (layer_index, layer) in layers.iter().enumerate() {
+            if layer.input_size() != feeding_width {
+                return Err(ModelError::LayerWidthMismatch {
+                    layer: layer_index,
+                    expected: feeding_width,
+                    got: layer.input_size(),
+                });
+            }
+            feeding_width = layer.hidden_size();
+        }
+        if head_weights.len() != feeding_width {
+            return Err(ModelError::WidthMismatch {
+                what: "LSTM head weights",
+                expected: feeding_width,
+                got: head_weights.len(),
+            });
+        }
+        Ok(Self {
             layers,
             head_weights: head_weights.into_boxed_slice(),
             head_bias,
             output_scratch: [0.0f32; 1],
             metadata: ModelMetadata::default(),
-        }
+        })
     }
 
     /// Attach provenance / training metadata to the model.  Chainable —
     /// callers typically do
-    /// `LstmModel::new(..).with_metadata(loader_metadata)`.
+    /// `LstmModel::new(..)?.with_metadata(loader_metadata)`.
     #[must_use]
     pub fn with_metadata(mut self, metadata: ModelMetadata) -> Self {
         self.metadata = metadata;
@@ -136,14 +177,11 @@ impl LstmModel {
             input_view = layer.hidden();
         }
 
-        // Head: dot(head_weights, final_hidden) + head_bias.
-        let final_hidden = self
-            .layers
-            .last()
-            .expect("LstmModel: layers must be non-empty")
-            .hidden();
+        // Head: dot(head_weights, final_hidden) + head_bias.  After the loop
+        // `input_view` is the final layer's hidden state (`new` guarantees
+        // at least one layer).
         let mut accumulator = self.head_bias;
-        for (weight, hidden_value) in self.head_weights.iter().zip(final_hidden.iter()) {
+        for (weight, hidden_value) in self.head_weights.iter().zip(input_view.iter()) {
             accumulator += weight * hidden_value;
         }
         accumulator
@@ -179,22 +217,53 @@ pub struct WaveNetBlock {
 impl WaveNetBlock {
     /// Assemble one residual block.
     ///
-    /// - `conv` — the dilated causal Conv1D producing `channels` outputs.
+    /// - `conv` — the dilated causal Conv1D mapping `channels` inputs to
+    ///   `channels` outputs (the residual frame feeds it directly).
     /// - `projection_weights` — length `channels · channels`, row-major.
     /// - `projection_bias` — length `channels`.
     ///
     /// **Not** real-time safe.
-    pub fn new(conv: Conv1d, projection_weights: Vec<f32>, projection_bias: Vec<f32>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// - [`ModelError::WidthMismatch`] if the conv's input and output
+    ///   channel counts differ.
+    /// - [`ModelError::WeightShapeMismatch`] / [`ModelError::BiasLengthMismatch`]
+    ///   if the projection does not match `channels`.
+    pub fn new(
+        conv: Conv1d,
+        projection_weights: Vec<f32>,
+        projection_bias: Vec<f32>,
+    ) -> Result<Self, ModelError> {
         let channels = conv.out_channels();
-        debug_assert_eq!(projection_weights.len(), channels * channels);
-        debug_assert_eq!(projection_bias.len(), channels);
-        Self {
+        if conv.in_channels() != channels {
+            return Err(ModelError::WidthMismatch {
+                what: "WaveNet block conv input channels",
+                expected: channels,
+                got: conv.in_channels(),
+            });
+        }
+        if projection_weights.len() != channels * channels {
+            return Err(ModelError::WeightShapeMismatch {
+                expected_rows: channels,
+                expected_cols: channels,
+                got_rows: projection_weights.len() / channels.max(1),
+                got_cols: channels,
+            });
+        }
+        if projection_bias.len() != channels {
+            return Err(ModelError::BiasLengthMismatch {
+                expected: channels,
+                got: projection_bias.len(),
+            });
+        }
+        Ok(Self {
             conv,
             projection_weights: projection_weights.into_boxed_slice(),
             projection_bias: projection_bias.into_boxed_slice(),
             conv_scratch: vec![0.0f32; channels].into_boxed_slice(),
             channels,
-        }
+        })
     }
 
     /// Number of residual channels.
@@ -271,26 +340,64 @@ pub struct WaveNetModel {
 impl WaveNetModel {
     /// Assemble a WaveNet amp model.
     ///
-    /// All `blocks` must share the same `channels` count and match
-    /// `lift_weights.len() == channels` and `projection_weights.len() ==
+    /// `blocks` must be non-empty and share the same `channels` count, with
+    /// `lift_weights.len() == lift_bias.len() == projection_weights.len() ==
     /// channels`.
+    ///
+    /// **Not** real-time safe.
+    ///
+    /// # Errors
+    ///
+    /// - [`ModelError::NoLayers`] if `blocks` is empty.
+    /// - [`ModelError::LayerWidthMismatch`] if a block's channel count
+    ///   differs from the first block's.
+    /// - [`ModelError::WidthMismatch`] / [`ModelError::BiasLengthMismatch`]
+    ///   if the lift-in or project-out vectors do not match `channels`.
     pub fn new(
         lift_weights: Vec<f32>,
         lift_bias: Vec<f32>,
         blocks: Vec<WaveNetBlock>,
         projection_weights: Vec<f32>,
         projection_bias: f32,
-    ) -> Self {
-        debug_assert!(!blocks.is_empty(), "WaveNetModel: blocks must be non-empty");
-        let channels = blocks[0].channels();
-        debug_assert!(
-            blocks.iter().all(|block| block.channels() == channels),
-            "WaveNetModel: all blocks must share the same channel count"
-        );
-        debug_assert_eq!(lift_weights.len(), channels);
-        debug_assert_eq!(lift_bias.len(), channels);
-        debug_assert_eq!(projection_weights.len(), channels);
-        Self {
+    ) -> Result<Self, ModelError> {
+        let Some(first) = blocks.first() else {
+            return Err(ModelError::NoLayers {
+                architecture: "WaveNet",
+            });
+        };
+        let channels = first.channels();
+        if let Some((block_index, block)) = blocks
+            .iter()
+            .enumerate()
+            .find(|(_, block)| block.channels() != channels)
+        {
+            return Err(ModelError::LayerWidthMismatch {
+                layer: block_index,
+                expected: channels,
+                got: block.channels(),
+            });
+        }
+        if lift_weights.len() != channels {
+            return Err(ModelError::WidthMismatch {
+                what: "WaveNet lift-in weights",
+                expected: channels,
+                got: lift_weights.len(),
+            });
+        }
+        if lift_bias.len() != channels {
+            return Err(ModelError::BiasLengthMismatch {
+                expected: channels,
+                got: lift_bias.len(),
+            });
+        }
+        if projection_weights.len() != channels {
+            return Err(ModelError::WidthMismatch {
+                what: "WaveNet project-out weights",
+                expected: channels,
+                got: projection_weights.len(),
+            });
+        }
+        Ok(Self {
             lift_weights: lift_weights.into_boxed_slice(),
             lift_bias: lift_bias.into_boxed_slice(),
             blocks,
@@ -299,7 +406,7 @@ impl WaveNetModel {
             frame_scratch: vec![0.0f32; channels].into_boxed_slice(),
             channels,
             metadata: ModelMetadata::default(),
-        }
+        })
     }
 
     /// Attach provenance / training metadata to the model.  Chainable.
@@ -445,7 +552,223 @@ impl PreparedModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ModelError;
+
+    /// An all-zero LSTM cell of the given widths.
+    fn zero_cell(input_size: usize, hidden_size: usize) -> Result<LstmCell, ModelError> {
+        LstmCell::new(
+            vec![0.0f32; 4 * hidden_size * input_size],
+            vec![0.0f32; 4 * hidden_size * hidden_size],
+            vec![0.0f32; 4 * hidden_size],
+            input_size,
+            hidden_size,
+        )
+    }
+
+    /// An all-zero `channels → channels` conv (kernel 1, dilation 1).
+    fn zero_conv(in_channels: usize, out_channels: usize) -> Result<Conv1d, ModelError> {
+        Conv1d::new(
+            vec![0.0f32; out_channels * in_channels],
+            vec![0.0f32; out_channels],
+            in_channels,
+            out_channels,
+            1,
+            1,
+        )
+    }
+
+    /// An all-zero residual block of `channels` channels.
+    fn zero_block(channels: usize) -> Result<WaveNetBlock, ModelError> {
+        WaveNetBlock::new(
+            zero_conv(channels, channels)?,
+            vec![0.0f32; channels * channels],
+            vec![0.0f32; channels],
+        )
+    }
+
+    // ── Shape validation (untrusted model files) ─────────────────────────────
+
+    #[test]
+    fn lstm_without_layers_is_rejected() {
+        let result = LstmModel::new(Vec::new(), Vec::new(), 0.0);
+        assert!(matches!(
+            result,
+            Err(ModelError::NoLayers {
+                architecture: "LSTM"
+            })
+        ));
+    }
+
+    /// The first layer is fed one raw sample; a wider input is refused.
+    #[test]
+    fn lstm_first_layer_must_take_one_sample() -> Result<(), ModelError> {
+        let result = LstmModel::new(vec![zero_cell(3, 4)?], vec![0.0; 4], 0.0);
+        assert!(matches!(
+            result,
+            Err(ModelError::LayerWidthMismatch {
+                layer: 0,
+                expected: 1,
+                got: 3
+            })
+        ));
+        Ok(())
+    }
+
+    /// Layer 1 must accept layer 0's hidden width.
+    #[test]
+    fn lstm_stacked_layer_widths_must_chain() -> Result<(), ModelError> {
+        let layers = vec![zero_cell(1, 4)?, zero_cell(5, 4)?];
+        let result = LstmModel::new(layers, vec![0.0; 4], 0.0);
+        assert!(matches!(
+            result,
+            Err(ModelError::LayerWidthMismatch {
+                layer: 1,
+                expected: 4,
+                got: 5
+            })
+        ));
+
+        let chained = LstmModel::new(vec![zero_cell(1, 4)?, zero_cell(4, 2)?], vec![0.0; 2], 0.0)?;
+        assert_eq!(chained.num_layers(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn lstm_head_must_match_last_hidden_size() -> Result<(), ModelError> {
+        let result = LstmModel::new(vec![zero_cell(1, 4)?], vec![0.0; 3], 0.0);
+        assert!(matches!(
+            result,
+            Err(ModelError::WidthMismatch {
+                expected: 4,
+                got: 3,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    /// The residual frame feeds the conv, so its input width must equal its
+    /// output width — otherwise the ring copy would panic on the audio thread.
+    #[test]
+    fn wavenet_block_conv_must_be_square() -> Result<(), ModelError> {
+        let result = WaveNetBlock::new(zero_conv(2, 3)?, vec![0.0; 9], vec![0.0; 3]);
+        assert!(matches!(
+            result,
+            Err(ModelError::WidthMismatch {
+                expected: 3,
+                got: 2,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    /// A short projection row would be sliced out of bounds per sample.
+    #[test]
+    fn wavenet_block_projection_shapes_are_checked() -> Result<(), ModelError> {
+        let short_weights = WaveNetBlock::new(zero_conv(3, 3)?, vec![0.0; 8], vec![0.0; 3]);
+        assert!(matches!(
+            short_weights,
+            Err(ModelError::WeightShapeMismatch { .. })
+        ));
+        let short_bias = WaveNetBlock::new(zero_conv(3, 3)?, vec![0.0; 9], vec![0.0; 2]);
+        assert!(matches!(
+            short_bias,
+            Err(ModelError::BiasLengthMismatch {
+                expected: 3,
+                got: 2
+            })
+        ));
+        Ok(())
+    }
+
+    /// No blocks used to panic on `blocks[0]` even in release.
+    #[test]
+    fn wavenet_without_blocks_is_rejected() {
+        let result = WaveNetModel::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0.0);
+        assert!(matches!(
+            result,
+            Err(ModelError::NoLayers {
+                architecture: "WaveNet"
+            })
+        ));
+    }
+
+    #[test]
+    fn wavenet_blocks_must_share_channel_count() -> Result<(), ModelError> {
+        let blocks = vec![zero_block(3)?, zero_block(3)?, zero_block(4)?];
+        let result = WaveNetModel::new(vec![0.0; 3], vec![0.0; 3], blocks, vec![0.0; 3], 0.0);
+        assert!(matches!(
+            result,
+            Err(ModelError::LayerWidthMismatch {
+                layer: 2,
+                expected: 3,
+                got: 4
+            })
+        ));
+        Ok(())
+    }
+
+    /// A short lift-in vector would index out of bounds per sample.
+    #[test]
+    fn wavenet_lift_and_projection_lengths_are_checked() -> Result<(), ModelError> {
+        let short_lift = WaveNetModel::new(
+            vec![0.0; 2],
+            vec![0.0; 3],
+            vec![zero_block(3)?],
+            vec![0.0; 3],
+            0.0,
+        );
+        assert!(matches!(
+            short_lift,
+            Err(ModelError::WidthMismatch {
+                what: "WaveNet lift-in weights",
+                ..
+            })
+        ));
+        let short_lift_bias = WaveNetModel::new(
+            vec![0.0; 3],
+            vec![0.0; 1],
+            vec![zero_block(3)?],
+            vec![0.0; 3],
+            0.0,
+        );
+        assert!(matches!(
+            short_lift_bias,
+            Err(ModelError::BiasLengthMismatch { .. })
+        ));
+        let long_projection = WaveNetModel::new(
+            vec![0.0; 3],
+            vec![0.0; 3],
+            vec![zero_block(3)?],
+            vec![0.0; 5],
+            0.0,
+        );
+        assert!(matches!(
+            long_projection,
+            Err(ModelError::WidthMismatch {
+                what: "WaveNet project-out weights",
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    /// Error messages name the problem (they reach the plugin's load log).
+    #[test]
+    fn validation_errors_are_descriptive() {
+        let message = ModelError::LayerWidthMismatch {
+            layer: 1,
+            expected: 4,
+            got: 5,
+        }
+        .to_string();
+        assert_eq!(message, "layer 1: expected input width 4, got 5");
+        let message = ModelError::NoLayers {
+            architecture: "WaveNet",
+        }
+        .to_string();
+        assert_eq!(message, "WaveNet model needs at least one layer");
+    }
 
     // ── LSTM model wrapper ───────────────────────────────────────────────────
 
@@ -462,7 +785,7 @@ mod tests {
             hidden_size,
         )?;
         let mut prepared =
-            PreparedModel::Lstm(LstmModel::new(vec![cell], vec![0.0f32; hidden_size], 0.0));
+            PreparedModel::Lstm(LstmModel::new(vec![cell], vec![0.0f32; hidden_size], 0.0)?);
         for step in 0..8 {
             let output = prepared.process_sample(step as f32);
             assert_eq!(output, 0.0);
@@ -483,7 +806,7 @@ mod tests {
             hidden_size,
         )?;
         // Freshly constructed cell has h = 0, so head output = head_bias.
-        let mut model = LstmModel::new(vec![cell], vec![1.0f32, 1.0], 0.42);
+        let mut model = LstmModel::new(vec![cell], vec![1.0f32, 1.0], 0.42)?;
         let output = model.process_sample(0.0);
         assert!((output - 0.42).abs() < 1e-6);
         Ok(())
@@ -494,34 +817,22 @@ mod tests {
     /// A "silent" WaveNet — all weights zero, all biases zero, block
     /// projection zero — must emit `projection_bias` for every sample.
     #[test]
-    fn silent_wavenet_emits_projection_bias() {
+    fn silent_wavenet_emits_projection_bias() -> Result<(), ModelError> {
         let channels = 4;
-        let conv = Conv1d::new(
-            vec![0.0f32; channels * channels],
-            vec![0.0f32; channels],
-            channels,
-            channels,
-            1,
-            1,
-        )
-        .expect("conv build");
-        let block = WaveNetBlock::new(
-            conv,
-            vec![0.0f32; channels * channels],
-            vec![0.0f32; channels],
-        );
+        let block = zero_block(channels)?;
         let model = WaveNetModel::new(
             vec![0.0f32; channels],
             vec![0.0f32; channels],
             vec![block],
             vec![0.0f32; channels],
             0.25,
-        );
+        )?;
         let mut prepared = PreparedModel::WaveNet(model);
         for step in 0..8 {
             let output = prepared.process_sample(step as f32);
             assert!((output - 0.25).abs() < 1e-6);
         }
+        Ok(())
     }
 
     /// Parameter counts sum weights + biases across every stored layer.
@@ -541,7 +852,7 @@ mod tests {
             input_size,
             hidden_size,
         )?;
-        let lstm = PreparedModel::Lstm(LstmModel::new(vec![cell], vec![0.0f32; hidden_size], 0.0));
+        let lstm = PreparedModel::Lstm(LstmModel::new(vec![cell], vec![0.0f32; hidden_size], 0.0)?);
         assert_eq!(lstm.parameter_count(), 117);
         assert_eq!(lstm.architecture_name(), "LSTM");
 
@@ -552,26 +863,14 @@ mod tests {
         // Project-out weights = 3, projection scalar bias = 1.
         // Total = 9 + 3 + 9 + 3 + 3 + 3 + 3 + 1 = 34.
         let channels = 3;
-        let conv = Conv1d::new(
-            vec![0.0f32; channels * channels],
-            vec![0.0f32; channels],
-            channels,
-            channels,
-            1,
-            1,
-        )?;
-        let block = WaveNetBlock::new(
-            conv,
-            vec![0.0f32; channels * channels],
-            vec![0.0f32; channels],
-        );
+        let block = zero_block(channels)?;
         let wavenet = PreparedModel::WaveNet(WaveNetModel::new(
             vec![0.0f32; channels],
             vec![0.0f32; channels],
             vec![block],
             vec![0.0f32; channels],
             0.0,
-        ));
+        )?);
         assert_eq!(wavenet.parameter_count(), 34);
         assert_eq!(wavenet.architecture_name(), "WaveNet");
         Ok(())
@@ -598,7 +897,7 @@ mod tests {
             format_name: Some("NAM".into()),
         };
         let lstm =
-            LstmModel::new(vec![cell], vec![0.0f32; hidden_size], 0.0).with_metadata(meta.clone());
+            LstmModel::new(vec![cell], vec![0.0f32; hidden_size], 0.0)?.with_metadata(meta.clone());
         let prepared = PreparedModel::Lstm(lstm);
 
         let read = prepared.metadata();
@@ -622,7 +921,7 @@ mod tests {
             input_size,
             hidden_size,
         )?;
-        let mut prepared = PreparedModel::Lstm(LstmModel::new(vec![cell], vec![1.0f32, 1.0], 0.0));
+        let mut prepared = PreparedModel::Lstm(LstmModel::new(vec![cell], vec![1.0f32, 1.0], 0.0)?);
         for step in 0..8 {
             let _ = prepared.process_sample(step as f32);
         }

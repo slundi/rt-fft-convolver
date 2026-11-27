@@ -334,7 +334,8 @@ fn build_dry_sentinel() -> rt_neural_core::WaveNetModel {
 
     let conv = Conv1d::new(vec![0.0f32; 1], vec![0.0f32; 1], 1, 1, 1, 1)
         .expect("sentinel conv1d must build");
-    let block = WaveNetBlock::new(conv, vec![0.0f32; 1], vec![0.0f32; 1]);
+    let block = WaveNetBlock::new(conv, vec![0.0f32; 1], vec![0.0f32; 1])
+        .expect("sentinel block must build");
     WaveNetModel::new(
         vec![0.0f32; 1],
         vec![0.0f32; 1],
@@ -342,6 +343,7 @@ fn build_dry_sentinel() -> rt_neural_core::WaveNetModel {
         vec![0.0f32; 1],
         0.0,
     )
+    .expect("sentinel model must build")
 }
 
 /// The `rt-ir-plugin-core::SlotError` variant matches the `rt-neural-core`
@@ -514,7 +516,9 @@ mod tests {
             hidden_size,
         )
         .expect("LstmCell::new");
-        PreparedModel::Lstm(LstmModel::new(vec![cell], vec![0.0f32; hidden_size], 0.0))
+        PreparedModel::Lstm(
+            LstmModel::new(vec![cell], vec![0.0f32; hidden_size], 0.0).expect("LstmModel::new"),
+        )
     }
 
     // ── NeuralModelWrapper ───────────────────────────────────────────────────
@@ -780,13 +784,13 @@ mod tests {
         )
         .expect("cell");
         let model = PreparedModel::Lstm(
-            LstmModel::new(vec![cell], vec![0.0f32; hidden_size], 0.0).with_metadata(
-                ModelMetadata {
+            LstmModel::new(vec![cell], vec![0.0f32; hidden_size], 0.0)
+                .expect("model")
+                .with_metadata(ModelMetadata {
                     source_gear_name: Some("Marshall JCM800".into()),
                     format_name: Some("NAM".into()),
                     ..ModelMetadata::default()
-                },
-            ),
+                }),
         );
         let params = NeuralAmpParams::default();
         let (mut controller, _processor) = NeuralAmpController::new(4, 48_000, &params);

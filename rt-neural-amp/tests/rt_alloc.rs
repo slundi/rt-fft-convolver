@@ -81,7 +81,9 @@ fn lstm_model() -> PreparedModel {
         hidden_size,
     )
     .expect("LstmCell::new");
-    PreparedModel::Lstm(LstmModel::new(vec![cell], weights(hidden_size), 0.0))
+    PreparedModel::Lstm(
+        LstmModel::new(vec![cell], weights(hidden_size), 0.0).expect("LstmModel::new"),
+    )
 }
 
 /// One audio-thread block — poll then render, exactly like the plugin —
