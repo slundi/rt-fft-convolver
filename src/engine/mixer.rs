@@ -22,6 +22,21 @@
 //! (energy `1e-12`) would otherwise get `1e6` — **+120 dB** — on its wet path:
 //! a danger to ears and monitors, from a user-supplied file.
 //!
+//! ## Multi-channel IRs
+//!
+//! A stereo (or multi-mic) IR must get **one** gain for all its channels:
+//! normalizing each channel separately would rebalance L/R and destroy the
+//! captured stereo image.  [`normalization_gain`] uses the *mean* channel
+//! energy,
+//!
+//! ```text
+//! ir_gain = 1 / sqrt( (1/C) · Σ_c Σ_n h_c[n]² )
+//! ```
+//!
+//! so a stereo IR with two identical channels gets exactly the mono gain
+//! (a plain sum over channels would make it 3 dB quieter than the same IR
+//! in mono), and channel ratios are preserved exactly.
+//!
 //! # Dry / Wet
 //!
 //! The `dry_wet` parameter (0.0 = fully dry, 1.0 = fully wet) uses an
@@ -44,6 +59,27 @@ use crate::utils::gain::db_to_linear;
 /// Upper bound on the normalization gain, in dB.  Normalization is meant to
 /// level typical IRs, not to boost a near-silent file by 100 dB.
 pub const MAX_IR_GAIN_DB: f32 = 24.0;
+
+/// One normalization gain shared by all channels of an IR:
+/// `1 / sqrt(mean channel energy)`, capped at [`MAX_IR_GAIN_DB`].
+///
+/// For a single channel this is `1 / ‖ir‖₂`, the gain [`Mixer`] uses.
+/// Applying the same gain to every channel keeps their balance (see the
+/// module docs).  Returns `1.0` for no channels or an all-silent IR.
+///
+/// **Not real-time** — reads every tap; call when preparing an IR.
+pub fn normalization_gain<'a>(channels: impl IntoIterator<Item = &'a [f32]>) -> f32 {
+    let (energy_sum, channel_count) = channels.into_iter().fold((0.0f32, 0usize), |acc, ir| {
+        let energy: f32 = ir.iter().map(|&x| x * x).sum();
+        (acc.0 + energy, acc.1 + 1)
+    });
+    if channel_count == 0 || energy_sum <= 0.0 {
+        return 1.0;
+    }
+    let mean_energy = energy_sum / channel_count as f32;
+    // Cap the boost so a near-silent IR cannot add +100 dB.
+    (1.0 / mean_energy.sqrt()).min(db_to_linear(MAX_IR_GAIN_DB))
+}
 
 /// Gain staging and dry/wet mixer for a convolution signal path.
 ///
@@ -83,16 +119,8 @@ impl Mixer {
     ///
     /// **Allocates** — call from a non-real-time thread.
     pub fn new(ir: &[f32], dry_wet: f32) -> Self {
-        // L2-norm of the IR: sqrt( Σ h[n]² ).
-        // Squaring first avoids repeated sqrt calls and stays numerically stable.
-        let energy: f32 = ir.iter().map(|&x| x * x).sum();
-        // Guard against silent / empty IR to avoid a divide-by-zero, and cap
-        // the boost so a near-silent IR cannot add +100 dB.
-        let ir_gain = if energy > 0.0 {
-            (1.0 / energy.sqrt()).min(db_to_linear(MAX_IR_GAIN_DB))
-        } else {
-            1.0
-        };
+        // 1 / ‖ir‖₂, capped; 1.0 for a silent / empty IR.
+        let ir_gain = normalization_gain([ir]);
 
         let mut m = Self {
             ir_gain,
@@ -181,6 +209,59 @@ mod tests {
         assert!(
             (got - expected).abs() < EPSILON,
             "{label}: expected {expected}, got {got}"
+        );
+    }
+
+    // ── Shared multi-channel normalization gain ───────────────────────────────
+
+    /// One channel: exactly the gain `Mixer` derives.
+    #[test]
+    fn single_channel_gain_matches_mixer() {
+        let ir = [0.3f32, -0.7, 0.2, 0.05];
+        assert_eq!(
+            normalization_gain([&ir[..]]),
+            Mixer::new(&ir, 1.0).ir_gain()
+        );
+    }
+
+    /// Two identical channels normalize like the mono IR (mean energy, not a
+    /// sum that would make the stereo version 3 dB quieter).
+    #[test]
+    fn identical_channels_get_the_mono_gain() {
+        let ir = [0.5f32, 0.25, -0.125];
+        assert_approx(
+            "stereo vs mono",
+            normalization_gain([&ir[..], &ir[..]]),
+            normalization_gain([&ir[..]]),
+        );
+    }
+
+    /// Unequal channels: `1 / sqrt(mean energy)` — L = 1, R = 3 → 1/√5.
+    #[test]
+    fn unequal_channels_use_mean_energy() {
+        let left = [1.0f32, 0.0];
+        let right = [3.0f32, 0.0];
+        assert_approx(
+            "1/sqrt(5)",
+            normalization_gain([&left[..], &right[..]]),
+            1.0 / 5.0f32.sqrt(),
+        );
+    }
+
+    #[test]
+    fn no_channels_or_silence_gives_unity() {
+        assert_eq!(normalization_gain(std::iter::empty::<&[f32]>()), 1.0);
+        let silent = [0.0f32; 8];
+        assert_eq!(normalization_gain([&silent[..], &silent[..]]), 1.0);
+    }
+
+    #[test]
+    fn shared_gain_is_capped() {
+        let quiet = [1e-6f32; 4];
+        assert_approx(
+            "cap",
+            normalization_gain([&quiet[..], &quiet[..]]),
+            db_to_linear(MAX_IR_GAIN_DB),
         );
     }
 

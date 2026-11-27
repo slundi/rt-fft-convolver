@@ -40,7 +40,9 @@ pub struct CabParams {
     pub low_cut_hz: f32,
     /// High-cut (low-pass) cutoff in Hz, post-convolution.
     pub high_cut_hz: f32,
-    /// Normalise each IR to unit L2-norm (uses the crate's `Mixer` gain).
+    /// Normalise the IR to unit L2-norm with **one** gain for all its
+    /// channels (mean channel energy, see
+    /// [`rt_fft_convolver::normalization_gain`]), keeping the stereo balance.
     pub ir_normalize: bool,
     /// Host bypass — output equals the untouched input.
     pub bypass: bool,

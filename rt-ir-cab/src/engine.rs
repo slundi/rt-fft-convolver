@@ -41,7 +41,7 @@
 use std::fs::File;
 use std::path::Path;
 
-use rt_fft_convolver::{HybridConvolver, LoadError, Mixer};
+use rt_fft_convolver::{HybridConvolver, LoadError, normalization_gain};
 use rt_ir_plugin_core::{
     BUTTERWORTH_Q, BYPASS_FADE_MS, Biquad, IrConsumer, IrPublisher, IrSlotBank, LinearRamp,
     MidiRouter, PreparedIr, SlotError, SlotEvent, db_to_gain, ir_handoff, ms_to_samples,
@@ -228,6 +228,15 @@ impl CabController {
         if usable {
             let ir = self.bank.get(slot).expect("checked usable");
             let ir_channels = ir.num_channels();
+            // One gain for every channel, so normalisation keeps the IR's L/R
+            // balance.  Computed over the IR channels that reach an output
+            // (output c plays IR channel c % ir_channels → channels 0..used).
+            let gain = if self.normalize {
+                let used = ir_channels.min(self.num_channels);
+                normalization_gain((0..used).filter_map(|index| ir.channel(index)))
+            } else {
+                1.0
+            };
             for c in 0..self.num_channels {
                 // Mono IR → same response on every output; multi-channel IR →
                 // map output channel c onto IR channel c (wrapping).  A
@@ -240,7 +249,7 @@ impl CabController {
                         let src = ir
                             .channel(c % ir_channels)
                             .expect("channel index wrapped in range");
-                        self.build_convolver(src)
+                        self.build_convolver(src, gain)
                     }
                 };
                 channels.push(Some(conv));
@@ -264,17 +273,14 @@ impl CabController {
         }
     }
 
-    /// Build one channel's convolver, applying IR normalisation if enabled.
-    fn build_convolver(&self, ir: &[f32]) -> HybridConvolver {
-        if self.normalize {
-            // `Mixer` derives 1/‖ir‖₂; pre-scale the IR so the convolution
-            // output is loudness-normalised.
-            let gain = Mixer::new(ir, 1.0).ir_gain();
-            let scaled: Vec<f32> = ir.iter().map(|&x| x * gain).collect();
-            HybridConvolver::new(&scaled, self.block_size)
-        } else {
-            HybridConvolver::new(ir, self.block_size)
+    /// Build one channel's convolver, pre-scaling the IR by the slot's shared
+    /// normalisation `gain` (`1.0` = normalisation off).
+    fn build_convolver(&self, ir: &[f32], gain: f32) -> HybridConvolver {
+        if gain == 1.0 {
+            return HybridConvolver::new(ir, self.block_size);
         }
+        let scaled: Vec<f32> = ir.iter().map(|&x| x * gain).collect();
+        HybridConvolver::new(&scaled, self.block_size)
     }
 }
 
@@ -1122,6 +1128,114 @@ mod tests {
         let got = render(&mut retuned, &input, |_, proc| proc.apply_params(&tuned));
 
         assert!(got == expected, "cutoff change not applied");
+    }
+
+    // ── IR normalisation ─────────────────────────────────────────────────────
+
+    /// One IR channel: a unit impulse scaled by `gain`.
+    fn impulse_channel(gain: f32) -> Vec<f32> {
+        let mut ir = vec![0.0f32; BLOCK];
+        ir[0] = gain;
+        ir
+    }
+
+    /// Render four blocks of a fixed broadband input through slot 0 holding
+    /// `ir`, returning both output channels.
+    fn render_normalized(ir: PreparedIr, normalize: bool) -> (Vec<f32>, Vec<f32>) {
+        let params = CabParams {
+            ir_normalize: normalize,
+            ..flat_params()
+        };
+        let (mut controller, mut proc) = CabController::new(BLOCK, SR, 2, &params);
+        controller.load_slot(0, ir).unwrap();
+        controller.activate(0);
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for block in 0..4 {
+            let input: Vec<f32> = (0..BLOCK)
+                .map(|n| (((block * BLOCK + n) * 7919) % 101) as f32 / 101.0 - 0.5)
+                .collect();
+            let mut out_l = vec![0.0f32; BLOCK];
+            let mut out_r = vec![0.0f32; BLOCK];
+            let ins: [&[f32]; 1] = [&input];
+            let mut outs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+            proc.process(&ins, &mut outs);
+            left.extend_from_slice(&out_l);
+            right.extend_from_slice(&out_r);
+        }
+        (left, right)
+    }
+
+    /// Normalising a stereo IR keeps its L/R balance: a right channel 3×
+    /// louder than the left stays 3× louder.  Per-channel normalisation
+    /// flattened both to unity.
+    #[test]
+    fn normalization_keeps_stereo_balance() {
+        let ir = PreparedIr::from_channels(vec![impulse_channel(1.0), impulse_channel(3.0)], SR);
+        let (left, right) = render_normalized(ir, true);
+        assert!(left.iter().any(|&s| s.abs() > 1e-4), "left was silent");
+        for (index, (&l, &r)) in left.iter().zip(&right).enumerate() {
+            assert!(
+                (r - 3.0 * l).abs() < 1e-4,
+                "sample {index}: R {r} != 3·L {l}"
+            );
+        }
+    }
+
+    /// Both channels get the one shared gain `1/sqrt(mean energy)` — here
+    /// `1/√((1² + 3²)/2) = 1/√5` — relative to the un-normalised render.
+    #[test]
+    fn normalization_applies_one_mean_energy_gain() {
+        let make =
+            || PreparedIr::from_channels(vec![impulse_channel(1.0), impulse_channel(3.0)], SR);
+        let (raw_left, raw_right) = render_normalized(make(), false);
+        let (left, right) = render_normalized(make(), true);
+        let gain = 1.0 / 5.0f32.sqrt();
+        for (raw, normalized) in [(&raw_left, &left), (&raw_right, &right)] {
+            for (index, (&r, &n)) in raw.iter().zip(normalized.iter()).enumerate() {
+                assert!(
+                    (n - gain * r).abs() < 1e-4,
+                    "sample {index}: {n} != {gain}·{r}"
+                );
+            }
+        }
+    }
+
+    /// A mono IR keeps the mono gain `1/‖ir‖₂` on both outputs: a ×4
+    /// impulse normalises to the same output as a ×1 impulse un-normalised.
+    #[test]
+    fn mono_ir_normalization_is_unchanged() {
+        let (loud_l, loud_r) = render_normalized(
+            PreparedIr::from_channels(vec![impulse_channel(4.0)], SR),
+            true,
+        );
+        let (unit_l, unit_r) = render_normalized(
+            PreparedIr::from_channels(vec![impulse_channel(1.0)], SR),
+            false,
+        );
+        for (got, want) in [(&loud_l, &unit_l), (&loud_r, &unit_r)] {
+            for (index, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                assert!((g - w).abs() < 1e-5, "sample {index}: {g} != {w}");
+            }
+        }
+    }
+
+    /// A stereo IR whose channels are identical normalises exactly like the
+    /// mono IR (mean, not summed, channel energy).
+    #[test]
+    fn identical_stereo_channels_normalize_like_mono() {
+        let channel: Vec<f32> = (0..BLOCK * 2).map(|k| 0.8f32.powi(k as i32)).collect();
+        let (mono_l, _) =
+            render_normalized(PreparedIr::from_channels(vec![channel.clone()], SR), true);
+        let (stereo_l, stereo_r) = render_normalized(
+            PreparedIr::from_channels(vec![channel.clone(), channel], SR),
+            true,
+        );
+        for (index, ((&m, &l), &r)) in mono_l.iter().zip(&stereo_l).zip(&stereo_r).enumerate() {
+            assert!(
+                (m - l).abs() < 1e-5 && (m - r).abs() < 1e-5,
+                "sample {index}"
+            );
+        }
     }
 
     // ── Shared IR data ───────────────────────────────────────────────────────
