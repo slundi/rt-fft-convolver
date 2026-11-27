@@ -144,13 +144,36 @@ impl FftHandler {
     /// No heap allocation and no panic.  Safe to call from the audio render
     /// thread.
     pub fn inverse(&mut self, input: &mut [Complex<f32>], output: &mut [f32]) {
-        let n = self.size();
+        self.inverse_unnormalized(input, output);
+
+        // Normalise by 1/N (rustfft/realfft both leave the IDFT un-scaled).
+        let norm = (self.size() as f32).recip();
+        for sample in output.iter_mut() {
+            *sample = flush_non_finite(*sample * norm);
+        }
+    }
+
+    /// Inverse complex-to-real FFT **without** the `1/N` normalisation and
+    /// without flushing non-finite samples.
+    ///
+    /// Each output sample is `N` times what [`Self::inverse`] would return.
+    /// For callers that fold the `1/N` into a spectrum built once — e.g. the
+    /// IR partitions of a convolution engine — and only use part of the
+    /// output: they skip a full `N`-sample multiply loop per call, and must
+    /// sanitise the samples they keep themselves.
+    ///
+    /// Same length contract and DC/Nyquist handling as [`Self::inverse`].
+    ///
+    /// # Real-time safety
+    /// No heap allocation and no panic.  Safe to call from the audio render
+    /// thread.
+    pub fn inverse_unnormalized(&mut self, input: &mut [Complex<f32>], output: &mut [f32]) {
         debug_assert_eq!(
             input.len(),
             self.spectrum_size(),
             "inverse: input length mismatch"
         );
-        debug_assert_eq!(output.len(), n, "inverse: output length mismatch");
+        debug_assert_eq!(output.len(), self.size(), "inverse: output length mismatch");
 
         match self
             .ifft
@@ -164,16 +187,7 @@ impl FftHandler {
             // Buffer-length errors are ruled out by construction; should
             // one ever occur, output silence rather than panic (release
             // builds abort the host on panic).
-            Err(_) => {
-                output.fill(0.0);
-                return;
-            }
-        }
-
-        // Normalise by 1/N (rustfft/realfft both leave the IDFT un-scaled).
-        let norm = (n as f32).recip();
-        for sample in output.iter_mut() {
-            *sample = flush_non_finite(*sample * norm);
+            Err(_) => output.fill(0.0),
         }
     }
 }
@@ -398,5 +412,42 @@ mod tests {
         handler.forward(&clean, &mut clean_spec);
 
         assert_eq!(dirty_spec, clean_spec);
+    }
+
+    /// `inverse_unnormalized` is exactly `N ×` `inverse` (bit-exact for a
+    /// power-of-two `N`, where scaling by `1/N` is exact).
+    #[test]
+    fn inverse_unnormalized_is_n_times_inverse() {
+        let n = 64;
+        let mut handler = FftHandler::new(n);
+        let signal: Vec<f32> = (0..n).map(|i| (i as f32 * 0.21).cos()).collect();
+        let mut spectrum = vec![Complex::default(); handler.spectrum_size()];
+        handler.forward(&signal, &mut spectrum);
+
+        let mut normalized = vec![0.0f32; n];
+        let mut raw = vec![0.0f32; n];
+        handler.inverse(&mut spectrum.clone(), &mut normalized);
+        handler.inverse_unnormalized(&mut spectrum, &mut raw);
+
+        for (raw_sample, norm_sample) in raw.iter().zip(&normalized) {
+            assert_eq!(*raw_sample, norm_sample * n as f32);
+        }
+    }
+
+    /// `inverse_unnormalized` leaves sanitising to the caller (its contract):
+    /// a non-finite bin comes back non-finite, while `inverse` flushes it.
+    #[test]
+    fn inverse_unnormalized_does_not_flush() {
+        let n = 16;
+        let mut handler = FftHandler::new(n);
+        let mut spectrum = vec![Complex::default(); handler.spectrum_size()];
+        spectrum[3] = Complex::new(f32::INFINITY, 0.0);
+        let mut raw = vec![0.0f32; n];
+        handler.inverse_unnormalized(&mut spectrum.clone(), &mut raw);
+        assert!(raw.iter().any(|sample| !sample.is_finite()));
+
+        let mut flushed = vec![0.0f32; n];
+        handler.inverse(&mut spectrum, &mut flushed);
+        assert!(flushed.iter().all(|sample| sample.is_finite()));
     }
 }

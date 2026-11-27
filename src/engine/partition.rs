@@ -52,6 +52,7 @@ use rustfft::num_complex::Complex;
 
 use crate::dsp::FftHandler;
 use crate::engine::fdl::{FreqDomainDelayLine, SplitSpectrum};
+use crate::utils::denormals::flush_non_finite;
 
 /// Uniform partitioned convolution engine for the IR tail.
 ///
@@ -73,7 +74,8 @@ pub struct UniformPartitionEngine {
     /// conjugate-symmetric and omitted) in split re/im layout so the
     /// complex-MAC kernel loads plain contiguous vectors.  `ir_spectra[k]`
     /// is the spectrum of IR samples `k*N .. (k+1)*N` (zero-padded to 2N in
-    /// the time domain before the transform).
+    /// the time domain before the transform), pre-scaled by `1/(2N)` — the
+    /// inverse FFT's normalisation, folded in once.
     ir_spectra: Vec<SplitSpectrum>,
 
     /// Frequency-domain delay line: circular buffer of the P most recent
@@ -135,6 +137,14 @@ impl UniformPartitionEngine {
 
         let mut fft = FftHandler::new(fft_size);
 
+        // The inverse FFT is un-normalised: its output is `fft_size` times
+        // too large.  Rather than rescaling 2N samples on every block, fold
+        // the `1/fft_size` into the IR spectra once, here.  The convolution
+        // is linear, so this scales the output identically — and for a
+        // power-of-two block size the factor is an exact power of two, so
+        // the result is bit-identical to normalising afterwards.
+        let ifft_norm = (fft_size as f32).recip();
+
         // ── Pre-transform each IR partition ───────────────────────────────
         // Each partition is zero-padded from block_size to fft_size before
         // the FFT so that the circular convolution matches linear convolution
@@ -149,6 +159,9 @@ impl UniformPartitionEngine {
 
                 let mut spectrum = vec![Complex::default(); spectrum_size];
                 fft.forward(&padded, &mut spectrum);
+                for bin in &mut spectrum {
+                    *bin *= ifft_norm;
+                }
                 // Store in split re/im layout for the complex-MAC kernel.
                 SplitSpectrum::from_complex(&spectrum)
             })
@@ -262,13 +275,17 @@ impl UniformPartitionEngine {
         self.acc_split.write_interleaved(&mut self.acc_buf);
 
         // ── Step 5: IFFT the accumulator ──────────────────────────────────
-        self.fft.inverse(&mut self.acc_buf, &mut self.out_buf);
+        // Un-normalised: the 1/(2N) already lives in `ir_spectra`.
+        self.fft
+            .inverse_unnormalized(&mut self.acc_buf, &mut self.out_buf);
 
         // ── Step 6: accumulate the valid second half into output ──────────
         // The first N samples are the circular wrap-around artifact; the
-        // second N samples are the correct linear-convolution result.
+        // second N samples are the correct linear-convolution result.  Only
+        // those are sanitised: an overflow to ±Inf in the MAC must not reach
+        // the caller as NaN.
         for (y, &x) in output.iter_mut().zip(self.out_buf[n..].iter()) {
-            *y += x;
+            *y += flush_non_finite(x);
         }
     }
 }
@@ -517,5 +534,103 @@ mod tests {
         for &y in &output {
             assert!((y - 11.0).abs() < EPSILON, "expected 11.0, got {y}");
         }
+    }
+
+    // ── Folded IFFT normalisation ─────────────────────────────────────────────
+
+    /// Time-domain reference convolution (`f64`, then rounded once).
+    fn naive(ir: &[f32], input: &[f32]) -> Vec<f32> {
+        (0..input.len())
+            .map(|n| {
+                let sum: f64 = ir
+                    .iter()
+                    .enumerate()
+                    .take(n + 1)
+                    .map(|(k, &h)| f64::from(h) * f64::from(input[n - k]))
+                    .sum();
+                sum as f32
+            })
+            .collect()
+    }
+
+    /// Folding `1/(2N)` into the IR spectra is exact for a power-of-two block:
+    /// the engine is bit-identical to the textbook pipeline built from the
+    /// same public pieces with an *unscaled* IR spectrum and a normalised
+    /// inverse FFT.
+    #[test]
+    fn folded_normalisation_is_bit_identical_for_power_of_two_blocks() {
+        let block_size = 64;
+        let fft_size = 2 * block_size;
+        let spectrum_size = block_size + 1;
+        let ir: Vec<f32> = (0..block_size)
+            .map(|k| ((k * 37) % 23) as f32 / 23.0 - 0.4)
+            .collect();
+        let input: Vec<f32> = (0..block_size).map(|n| (n as f32 * 0.31).sin()).collect();
+
+        let mut engine = UniformPartitionEngine::new(&ir, block_size);
+        let mut got = vec![0.0f32; block_size];
+        engine.process(&input, &mut got);
+
+        // Reference: unscaled IR spectrum, FDL MAC, normalised inverse.
+        let mut fft = FftHandler::new(fft_size);
+        let mut padded_ir = vec![0.0f32; fft_size];
+        padded_ir[..block_size].copy_from_slice(&ir);
+        let mut ir_spectrum = vec![Complex::default(); spectrum_size];
+        fft.forward(&padded_ir, &mut ir_spectrum);
+        let ir_split = [SplitSpectrum::from_complex(&ir_spectrum)];
+
+        let mut window = vec![0.0f32; fft_size];
+        window[block_size..].copy_from_slice(&input);
+        let mut spectrum = vec![Complex::default(); spectrum_size];
+        fft.forward(&window, &mut spectrum);
+        let mut fdl = FreqDomainDelayLine::new(1, spectrum_size);
+        fdl.push(&spectrum);
+        let mut acc = SplitSpectrum::zeros(spectrum_size);
+        fdl.accumulate(&ir_split, &mut acc);
+        acc.write_interleaved(&mut spectrum);
+        let mut time = vec![0.0f32; fft_size];
+        fft.inverse(&mut spectrum, &mut time);
+
+        assert_eq!(got, time[block_size..]);
+    }
+
+    /// For other block sizes `1/(2N)` is not exact in binary, but the result
+    /// still matches the reference convolution to f32 rounding — across
+    /// several partitions and blocks.
+    #[test]
+    fn non_power_of_two_blocks_still_match_reference() {
+        for block_size in [48usize, 100] {
+            let ir: Vec<f32> = (0..block_size * 3 + 7)
+                .map(|k| 0.98f32.powi(k as i32) * if k % 2 == 0 { 1.0 } else { -0.6 })
+                .collect();
+            let input: Vec<f32> = (0..block_size * 6)
+                .map(|n| ((n * 13) % 29) as f32 / 29.0 - 0.5)
+                .collect();
+            let blocks: Vec<&[f32]> = input.chunks(block_size).collect();
+            let got = run_blocks(&ir, block_size, &blocks);
+            let expected = naive(&ir, &input);
+            for (index, (g, e)) in got.iter().zip(&expected).enumerate() {
+                assert!(
+                    (g - e).abs() < 1e-4,
+                    "block {block_size}, y[{index}]: got {g}, expected {e}"
+                );
+            }
+        }
+    }
+
+    /// The un-normalised inverse no longer sanitises, so the engine flushes
+    /// the samples it keeps: a MAC that overflows to ±Inf (→ NaN after the
+    /// IFFT) must not reach the caller.
+    #[test]
+    fn overflowing_mac_output_is_flushed() {
+        let block_size = 64;
+        let ir = vec![1e30f32; block_size];
+        let mut engine = UniformPartitionEngine::new(&ir, block_size);
+        let mut out = vec![0.0f32; block_size];
+        engine.process(&vec![1e30f32; block_size], &mut out);
+        assert!(
+            out.iter().all(|y| y.is_finite()),
+            "non-finite output: {out:?}"
+        );
     }
 }
