@@ -48,6 +48,41 @@
 //! | x86 / x86_64 | MXCSR FTZ (bit 15) + DAZ (bit 6) | SSE required; always present on x86_64 |
 //! | AArch64 | FPCR FZ (bit 24) | ARM FPU flush-to-zero |
 //! | Other | no-op guard | safe but unprotected |
+//!
+//! # Nesting and cost
+//!
+//! Writing MXCSR (`ldmxcsr`) is a serialising instruction, a few tens of
+//! cycles.  When FTZ (and DAZ) are already on — an outer guard, or a host
+//! that flushes denormals itself — [`DenormalGuard`] only *reads* the
+//! register and skips both the write on entry and the restore on drop.
+//! Nested guards (a plugin callback wrapping an engine that takes its own)
+//! therefore cost one register read each.
+//!
+//! The guards in the plugins are **not** redundant with the framework:
+//! `nice-plug` only enables FTZ around `process()` behind its opt-in
+//! `unsafe_flush_denormals` feature (not enabled in this workspace), and
+//! never sets DAZ.
+//!
+//! # Soundness caveat (inline-assembly rules)
+//!
+//! Rust's inline-assembly rules require an `asm!` block to leave the
+//! floating-point control state as it found it.  The guard deliberately
+//! changes MXCSR / FPCR in one `asm!` block and restores it in another, so the
+//! compiled code *between* them runs in a mode the compiler is formally
+//! allowed to assume is the default — technically undefined behaviour.
+//!
+//! In practice the risk is small, and this is what every Rust audio framework
+//! does (`nih-plug` / `nice-plug` included).  LLVM assumes the default FP
+//! environment, so the possible miscompilations are limited to that
+//! assumption: it may constant-fold float expressions inside the guard, or
+//! move register-only float operations across the `asm!` boundaries, so a
+//! few operations run *without* FTZ/DAZ — producing a subnormal where the
+//! hardware would have produced `0.0`, or paying the denormal penalty once.
+//! FTZ/DAZ only ever change results that were subnormal, so none of this is
+//! audible or unsafe in the memory sense.  Should Rust gain a sanctioned way
+//! to scope the FP environment, the guard should move to it.  Until then,
+//! keep guards around plain DSP loops and do not rely on bit-exact subnormal
+//! behaviour inside them.
 
 // ─── x86 / x86_64 constants ──────────────────────────────────────────────────
 
@@ -147,13 +182,19 @@ pub fn flush_non_finite(x: f32) -> f32 {
 ///
 /// The previous FPU control state is saved on construction and restored on
 /// drop, making guards safe to nest and safe to use inside plugin hosts that
-/// may have their own FPU settings.
+/// may have their own FPU settings.  If the flags are already on, the guard
+/// changes nothing and restores nothing (see the module docs, "Nesting and
+/// cost").
+///
+/// The guard is `!Send`: the control register is per-thread, so it must be
+/// dropped on the thread that created it.
 ///
 /// # Real-time safety
 ///
-/// `new()` and `drop()` each perform **one** privileged register read and one
-/// write — O(1), no allocation, no locking.  Both are safe to call from the
-/// audio render thread.
+/// `new()` performs one register read and, only if the flags were off, one
+/// write; `drop()` writes back only in that case — O(1), no allocation, no
+/// locking.  Both are safe to call from the audio render thread.  See the
+/// module docs for the inline-assembly soundness caveat.
 ///
 /// # Example
 ///
@@ -174,6 +215,14 @@ pub struct DenormalGuard {
     /// Saved FPCR value (AArch64).
     #[cfg(target_arch = "aarch64")]
     prev_fpcr: u64,
+
+    /// Whether `new()` changed the register, i.e. `drop()` must restore it.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    restore: bool,
+
+    /// Makes the guard `!Send` / `!Sync`: it describes *this* thread's
+    /// control register.
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl DenormalGuard {
@@ -186,8 +235,18 @@ impl DenormalGuard {
             // SAFETY: `read_mxcsr` / `write_mxcsr` only access the MXCSR
             // register of the current thread via `stmxcsr` / `ldmxcsr`.
             let prev_mxcsr = unsafe { read_mxcsr() };
-            unsafe { write_mxcsr(prev_mxcsr | MXCSR_FTZ | MXCSR_DAZ) };
-            Self { prev_mxcsr }
+            let wanted = prev_mxcsr | MXCSR_FTZ | MXCSR_DAZ;
+            // Skip the serialising `ldmxcsr` when an outer guard (or the host)
+            // already set both flags.
+            let restore = wanted != prev_mxcsr;
+            if restore {
+                unsafe { write_mxcsr(wanted) };
+            }
+            Self {
+                prev_mxcsr,
+                restore,
+                _not_send: std::marker::PhantomData,
+            }
         }
 
         #[cfg(target_arch = "aarch64")]
@@ -198,14 +257,27 @@ impl DenormalGuard {
             // other threads (FPCR is per-thread on all OSes we target).
             unsafe {
                 core::arch::asm!("mrs {0}, fpcr", out(reg) prev_fpcr);
-                core::arch::asm!("msr fpcr, {0}", in(reg) prev_fpcr | FPCR_FZ);
             }
-            Self { prev_fpcr }
+            let wanted = prev_fpcr | FPCR_FZ;
+            let restore = wanted != prev_fpcr;
+            if restore {
+                // SAFETY: as above — only the current thread's FPCR changes.
+                unsafe {
+                    core::arch::asm!("msr fpcr, {0}", in(reg) wanted);
+                }
+            }
+            Self {
+                prev_fpcr,
+                restore,
+                _not_send: std::marker::PhantomData,
+            }
         }
 
         // On all other architectures the guard is a harmless no-op.
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-        Self {}
+        Self {
+            _not_send: std::marker::PhantomData,
+        }
     }
 }
 
@@ -219,15 +291,19 @@ impl Drop for DenormalGuard {
     #[inline]
     fn drop(&mut self) {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        // SAFETY: restoring a value we previously read from the same register.
-        unsafe {
-            write_mxcsr(self.prev_mxcsr);
+        if self.restore {
+            // SAFETY: restoring a value we previously read from the same register.
+            unsafe {
+                write_mxcsr(self.prev_mxcsr);
+            }
         }
 
         #[cfg(target_arch = "aarch64")]
-        // SAFETY: restoring a value we previously read from the same register.
-        unsafe {
-            core::arch::asm!("msr fpcr, {0}", in(reg) self.prev_fpcr);
+        if self.restore {
+            // SAFETY: restoring a value we previously read from the same register.
+            unsafe {
+                core::arch::asm!("msr fpcr, {0}", in(reg) self.prev_fpcr);
+            }
         }
     }
 }
@@ -464,5 +540,113 @@ mod tests {
         // Restore the original register so subsequent work on this worker
         // thread is unaffected.
         unsafe { write_mxcsr(original) };
+    }
+
+    /// MXCSR rounding-control field (bits 13–14); `0b11 << 13` = round
+    /// toward zero.  Used as a marker the guard itself never touches.
+    #[cfg(target_arch = "x86_64")]
+    const MXCSR_RC_TOWARD_ZERO: u32 = 0b11 << 13;
+
+    /// With FTZ and DAZ already on, the guard writes nothing: not on entry,
+    /// and not on drop — a change made while it is live survives its drop.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_guard_skips_writes_when_flags_already_on() {
+        let _fpu = fpu_lock();
+        let original = unsafe { read_mxcsr() };
+        let prior = original | MXCSR_FTZ | MXCSR_DAZ;
+        unsafe { write_mxcsr(prior) };
+
+        {
+            let guard = DenormalGuard::new();
+            assert!(!guard.restore, "flags already on: nothing to restore");
+            assert_eq!(unsafe { read_mxcsr() }, prior, "guard wrote MXCSR");
+            // Marker change while the guard is live.
+            unsafe { write_mxcsr(prior | MXCSR_RC_TOWARD_ZERO) };
+        }
+
+        let after = unsafe { read_mxcsr() };
+        unsafe { write_mxcsr(original) };
+        assert_eq!(
+            after,
+            prior | MXCSR_RC_TOWARD_ZERO,
+            "drop restored MXCSR although the guard changed nothing"
+        );
+    }
+
+    /// Only one write pair for nested guards: the outer guard sets the flags
+    /// and restores them; the inner one is a read-only no-op.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_nested_inner_guard_is_a_no_op() {
+        let _fpu = fpu_lock();
+        let original = unsafe { read_mxcsr() };
+        let baseline = original & !(MXCSR_FTZ | MXCSR_DAZ);
+        unsafe { write_mxcsr(baseline) };
+
+        {
+            let outer = DenormalGuard::new();
+            assert!(outer.restore);
+            {
+                let inner = DenormalGuard::new();
+                assert!(!inner.restore);
+            }
+            let live = unsafe { read_mxcsr() };
+            assert_eq!(
+                live & (MXCSR_FTZ | MXCSR_DAZ),
+                MXCSR_FTZ | MXCSR_DAZ,
+                "inner drop must leave the outer guard's flags on"
+            );
+        }
+
+        let after = unsafe { read_mxcsr() };
+        unsafe { write_mxcsr(original) };
+        assert_eq!(after, baseline, "outer drop must restore the baseline");
+    }
+
+    /// Only FTZ on (the `nice-plug` `unsafe_flush_denormals` state): the
+    /// guard still adds DAZ, then restores the FTZ-only state.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_guard_adds_daz_over_ftz_only_host() {
+        let _fpu = fpu_lock();
+        let original = unsafe { read_mxcsr() };
+        let ftz_only = (original | MXCSR_FTZ) & !MXCSR_DAZ;
+        unsafe { write_mxcsr(ftz_only) };
+
+        {
+            let guard = DenormalGuard::new();
+            assert!(guard.restore);
+            assert!(unsafe { read_mxcsr() } & MXCSR_DAZ != 0, "DAZ not added");
+        }
+
+        let after = unsafe { read_mxcsr() };
+        unsafe { write_mxcsr(original) };
+        assert_eq!(after, ftz_only);
+    }
+
+    /// AArch64 mirror of the nesting test: the inner guard changes nothing.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn aarch64_nested_inner_guard_is_a_no_op() {
+        let _fpu = fpu_lock();
+        let outer = DenormalGuard::new();
+        let inner = DenormalGuard::new();
+        assert!(!inner.restore, "FZ already set by the outer guard");
+        drop(inner);
+        drop(outer);
+    }
+
+    /// Compile-time check that the guard is `!Send`: if it were `Send`, both
+    /// impls would apply and the call below would be ambiguous (a compile
+    /// error).
+    #[test]
+    fn guard_is_not_send() {
+        trait AmbiguousIfSend<Marker> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+        <DenormalGuard as AmbiguousIfSend<_>>::check();
     }
 }
