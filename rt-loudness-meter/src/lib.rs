@@ -16,6 +16,10 @@
 //!   integration on `Start/Stop`, edge-triggers `Reset`, publishes the
 //!   lock-free broadcast) and [`MeterLogger`](engine::MeterLogger) (off-RT
 //!   worker polling the broadcast into a CSV / JSON file).
+//! - [`log_file`] — the plugin's log-file I/O: [`start_log`](log_file::start_log)
+//!   creates a fresh file (never truncating an existing one, absolute
+//!   `.csv` / `.json` / `.jsonl` paths only) and starts the logger;
+//!   [`LogStatus`](log_file::LogStatus) feeds the editor's status line.
 //! - [`ui`] — pure, `egui`-free editor logic (LUFS / dBTP formatting, the
 //!   scrolling short-term [`LoudnessHistory`](ui::LoudnessHistory), the
 //!   [`Compliance`](ui::Compliance) LED classifier, the display histogram, and
@@ -34,10 +38,12 @@
 //! `*Controller` / `ir_handoff` — just a resident [`MeterProcessor`].
 
 pub mod engine;
+pub mod log_file;
 pub mod params;
 pub mod ui;
 
 pub use engine::{LogFormat, MeterLogger, MeterProcessor};
+pub use log_file::{LogStatus, start_log};
 pub use params::{CUSTOM_DBTP_RANGE, CUSTOM_LUFS_RANGE, LoudnessParams, Target};
 pub use ui::{Compliance, LoudnessHistory};
 

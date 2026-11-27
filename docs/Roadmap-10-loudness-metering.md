@@ -231,8 +231,12 @@ resident [`MeterProcessor`](../rt-loudness-meter/src/engine.rs) is built once in
   - `Log` bool → the off-RT [`MeterLogger`](../rt-loudness-meter/src/engine.rs)
     worker polls the lock-free broadcast into a CSV / JSON file; started /
     stopped via the host background executor, never on the audio thread.  The
-    file-*path* picker lands with the Phase 3 editor (a `#[persist]` path field
-    is already in place); until a path is set, `Log` is inert.
+    `#[persist]` path is typed into the editor;
+    [`start_log`](../rt-loudness-meter/src/log_file.rs) only creates **new**
+    files (`create_new`, numbered sibling if the name is taken — never
+    truncating), accepts absolute `.csv` / `.json` / `.jsonl` paths only (the
+    extension picks the format), and reports failures — no path, refused
+    path, write errors — on the editor's status line.
 - [x] **MIDI**:
   - `Reset` and `Start / Stop` are automatable `BoolParam`s a host binds to a
     footswitch / transport CC via MIDI learn (the idiomatic `nih-plug` path),
@@ -274,6 +278,11 @@ clean under `just check-gui rt-loudness-meter`.
   (`pos_samples() == None`, e.g. a live monitor) leaves the manual `Start/Stop`
   in charge.  (Auto-*reset* on transport rewind is a later refinement; manual
   `Reset` covers it for now.)
+- **Log file** — a path text field (committed on focus loss once
+  [`validate_log_path`](../rt-loudness-meter/src/log_file.rs) accepts it) and
+  a status line driven by [`LogStatus`](../rt-loudness-meter/src/log_file.rs).
+  No native file dialog yet: that needs a dependency such as `rfd` with its
+  GTK / portal system libraries.
 
 ## Phase 4: Testing ✅
 

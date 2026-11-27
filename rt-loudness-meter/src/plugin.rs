@@ -28,11 +28,17 @@
 //! Toggling `Log` dispatches a [`LogTask`] to the background executor, which
 //! starts / stops the off-RT [`MeterLogger`](crate::engine::MeterLogger).  The
 //! audio thread only ever publishes to the lock-free broadcast the logger
-//! polls — it never opens files or spawns threads.  (The log-file *path* picker
-//! arrives with the Phase 3 editor; until a path is set, `Log` is inert.)
+//! polls — it never opens files or spawns threads.
+//!
+//! The log-file path is typed into the editor and persisted with the state.
+//! Each start creates a **new** file via [`start_log`] (an existing file is
+//! never truncated, whoever set the path), and the outcome — including "no
+//! path set" and mid-run write errors — is shown on the editor's status line
+//! through the shared [`LogStatus`].
 
-use std::fs::File;
 use std::num::NonZeroU32;
+#[cfg(feature = "gui")]
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,7 +52,10 @@ use nice_plug_egui::{
 };
 use parking_lot::Mutex as PlMutex;
 
-use crate::engine::{LogFormat, MeterLogger, MeterProcessor};
+use crate::engine::{MeterLogger, MeterProcessor};
+#[cfg(feature = "gui")]
+use crate::log_file::validate_log_path;
+use crate::log_file::{LogStatus, start_log};
 use crate::params::{CUSTOM_DBTP_RANGE, CUSTOM_LUFS_RANGE, LoudnessParams, Target};
 use crate::ui::effective_running;
 #[cfg(feature = "gui")]
@@ -109,8 +118,9 @@ struct LoudnessPluginParams {
     #[id = "byp"]
     bypass: BoolParam,
 
-    /// Log-file path, restored with the plugin state (set by the Phase 3
-    /// editor's file picker).
+    /// Log-file path, restored with the plugin state (typed into the editor).
+    /// Untrusted when it comes from a preset: [`start_log`] only ever creates
+    /// new `.csv` / `.json` / `.jsonl` files at absolute paths.
     #[persist = "log-path"]
     log_path: PlMutex<Option<String>>,
 }
@@ -171,6 +181,11 @@ struct LoudnessEditorState {
     history: LoudnessHistory,
     /// Last time a short-term sample was pushed (throttled to 100 ms).
     last_push: Option<std::time::Instant>,
+    /// Text in the log-path field; seeded from the persisted path on first
+    /// draw, committed back to it when the field loses focus.
+    log_path_text: Option<String>,
+    /// Why the typed path was refused, if it was.
+    log_path_error: Option<String>,
 }
 
 #[cfg(feature = "gui")]
@@ -179,9 +194,65 @@ impl LoudnessEditorState {
         Self {
             history: LoudnessHistory::new(crate::ui::GRAPH_LEN),
             last_push: None,
+            log_path_text: None,
+            log_path_error: None,
         }
     }
 }
+
+/// Draw the log-file path field and the logger status line.
+///
+/// A path is only stored once [`validate_log_path`] accepts it; it is used
+/// from the next `Log` start on.
+#[cfg(feature = "gui")]
+fn draw_log_controls(
+    ui: &mut egui::Ui,
+    state: &mut LoudnessEditorState,
+    log_path: &PlMutex<Option<String>>,
+    status: LogStatus,
+) {
+    ui.horizontal(|ui| {
+        ui.label("Log file");
+        let text = state
+            .log_path_text
+            .get_or_insert_with(|| log_path.lock().clone().unwrap_or_default());
+        let response = ui.add(
+            egui::TextEdit::singleline(text)
+                .hint_text("/absolute/path/session.csv")
+                .desired_width(f32::INFINITY),
+        );
+        if response.lost_focus() {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                *log_path.lock() = None;
+                state.log_path_error = None;
+            } else {
+                match validate_log_path(Path::new(trimmed)) {
+                    Ok(_) => {
+                        *log_path.lock() = Some(trimmed.to_string());
+                        state.log_path_error = None;
+                    }
+                    Err(error) => state.log_path_error = Some(error.to_string()),
+                }
+            }
+        }
+    });
+
+    let (label, colour) = match (&state.log_path_error, &status) {
+        (Some(error), _) => (format!("Path refused: {error}"), ERROR_COLOUR),
+        (None, LogStatus::Failed(_)) => (status.label(), ERROR_COLOUR),
+        (None, LogStatus::Logging(_)) => (status.label(), LOGGING_COLOUR),
+        (None, LogStatus::Off) => (status.label(), egui::Color32::GRAY),
+    };
+    ui.label(egui::RichText::new(label).small().color(colour));
+}
+
+/// Status-line colour for a log error.
+#[cfg(feature = "gui")]
+const ERROR_COLOUR: egui::Color32 = egui::Color32::from_rgb(0xd0, 0x50, 0x40);
+/// Status-line colour while logging.
+#[cfg(feature = "gui")]
+const LOGGING_COLOUR: egui::Color32 = egui::Color32::from_rgb(0x40, 0xd0, 0x60);
 
 /// The LED colour for a compliance state.
 #[cfg(feature = "gui")]
@@ -298,6 +369,9 @@ pub struct LoudnessMeterPlugin {
     broadcast: Arc<MeterBroadcast>,
     /// The running log worker, started / stopped off-thread.
     logger: Arc<PlMutex<Option<MeterLogger>>>,
+    /// Outcome of the last start / stop, written off-thread, shown by the
+    /// editor.
+    log_status: Arc<PlMutex<LogStatus>>,
     /// Last `Log` value, for edge detection.
     last_log_enabled: bool,
 
@@ -314,6 +388,7 @@ impl Default for LoudnessMeterPlugin {
             processor: None,
             broadcast: Arc::new(MeterBroadcast::new()),
             logger: Arc::new(PlMutex::new(None)),
+            log_status: Arc::new(PlMutex::new(LogStatus::Off)),
             last_log_enabled: false,
             #[cfg(feature = "gui")]
             editor_state: EguiEditorState::from_size(EDITOR_SIZE, 1.0),
@@ -332,6 +407,8 @@ const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(520.0, 640.0);
 pub struct LoudnessMeterEditor {
     params: Arc<LoudnessPluginParams>,
     broadcast: Arc<MeterBroadcast>,
+    logger: Arc<PlMutex<Option<MeterLogger>>>,
+    log_status: Arc<PlMutex<LogStatus>>,
     /// Host GUI context for parameter edits; `Some` only while the window is open.
     gui_context: Option<GuiContext>,
     state: LoudnessEditorState,
@@ -469,6 +546,18 @@ impl NiceEguiApp for LoudnessMeterEditor {
                 ui.add(widgets::ParamSlider::for_param(&params.reset, setter));
                 ui.add(widgets::ParamSlider::for_param(&params.log_enabled, setter));
             });
+            let writer_failed = self
+                .logger
+                .lock()
+                .as_ref()
+                .is_some_and(MeterLogger::has_failed);
+            let status = self.log_status.lock().clone();
+            draw_log_controls(
+                ui,
+                state,
+                &params.log_path,
+                status.with_writer_failed(writer_failed),
+            );
 
             // Keep animating even without host automation.
             ui.ctx().request_repaint();
@@ -517,6 +606,8 @@ impl Plugin for LoudnessMeterPlugin {
         let app = LoudnessMeterEditor {
             params: self.params.clone(),
             broadcast: self.broadcast.clone(),
+            logger: self.logger.clone(),
+            log_status: self.log_status.clone(),
             gui_context: None,
             state: LoudnessEditorState::new(),
         };
@@ -531,27 +622,30 @@ impl Plugin for LoudnessMeterPlugin {
     fn task_executor(&mut self) -> TaskExecutor<Self> {
         let params = self.params.clone();
         let logger = self.logger.clone();
+        let log_status = self.log_status.clone();
         let broadcast = self.broadcast.clone();
-        Box::new(move |task| match task {
-            LogTask::Start => {
-                let path = params.log_path.lock().clone();
-                let Some(path) = path.filter(|value| !value.is_empty()) else {
-                    return;
-                };
-                // The plugin crate owns file I/O; the logger only sees a sink.
-                let Ok(file) = File::create(&path) else {
-                    return;
-                };
-                if let Ok(worker) =
-                    MeterLogger::start(file, LogFormat::Csv, broadcast.clone(), LOG_PERIOD)
-                {
-                    // Replacing the slot drops (and joins) any previous worker.
-                    *logger.lock() = Some(worker);
+        Box::new(move |task| {
+            // Join any previous worker outside the lock (it may be mid-sleep),
+            // so the editor never waits on it.
+            let previous = logger.lock().take();
+            drop(previous);
+            let status = match task {
+                LogTask::Start => {
+                    let path = params.log_path.lock().clone();
+                    match start_log(path.as_deref(), broadcast.clone(), LOG_PERIOD) {
+                        Ok((worker, written)) => {
+                            *logger.lock() = Some(worker);
+                            LogStatus::Logging(written)
+                        }
+                        Err(error) => {
+                            nice_error!("cannot start the loudness log: {error}");
+                            LogStatus::Failed(error.to_string())
+                        }
+                    }
                 }
-            }
-            LogTask::Stop => {
-                *logger.lock() = None;
-            }
+                LogTask::Stop => LogStatus::Off,
+            };
+            *log_status.lock() = status;
         })
     }
 

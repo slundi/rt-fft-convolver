@@ -207,6 +207,8 @@ pub fn format_row(format: LogFormat, elapsed_s: f64, values: &MeterValues) -> St
 /// the worker.
 pub struct MeterLogger {
     stop: Arc<AtomicBool>,
+    /// Set by the worker when a row cannot be written; it then exits.
+    failed: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -235,25 +237,37 @@ impl MeterLogger {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = stop.clone();
+        let failed = Arc::new(AtomicBool::new(false));
+        let (stop_thread, failed_thread) = (stop.clone(), failed.clone());
         let handle = thread::spawn(move || {
             let start = Instant::now();
             // Write-then-sleep so the first row lands immediately.
             while !stop_thread.load(Ordering::Acquire) {
                 let elapsed = start.elapsed().as_secs_f64();
                 let row = format_row(format, elapsed, &broadcast.load());
-                if writer.write_all(row.as_bytes()).is_err() {
+                // `BufWriter` defers most errors to the flush, so check both.
+                let written = writer
+                    .write_all(row.as_bytes())
+                    .and_then(|()| writer.flush());
+                if written.is_err() {
+                    failed_thread.store(true, Ordering::Release);
                     break;
                 }
-                let _ = writer.flush();
                 thread::sleep(period);
             }
         });
 
         Ok(Self {
             stop,
+            failed,
             handle: Some(handle),
         })
+    }
+
+    /// Whether the worker hit a write error (disk full, file removed on a
+    /// network share, …) and stopped logging.
+    pub fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
     }
 
     /// Signal the worker to stop and wait for it to finish.
@@ -442,6 +456,57 @@ mod tests {
             Duration::from_millis(5),
         );
         assert!(result.is_err());
+    }
+
+    /// Sink that accepts the first `budget` bytes, then fails every write.
+    struct FillingSink {
+        budget: usize,
+    }
+
+    impl Write for FillingSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.len() > self.budget {
+                return Err(io::Error::other("disk full"));
+            }
+            self.budget -= buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A write error after the header is reported through `has_failed`
+    /// instead of the worker exiting silently.
+    #[test]
+    fn logger_reports_mid_run_write_error() {
+        let broadcast = Arc::new(MeterBroadcast::new());
+        let sink = FillingSink {
+            budget: csv_header().len(),
+        };
+        let logger = MeterLogger::start(sink, LogFormat::Csv, broadcast, Duration::from_millis(1))
+            .expect("header fits");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !logger.has_failed() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(logger.has_failed());
+        logger.stop();
+    }
+
+    #[test]
+    fn healthy_logger_has_not_failed() {
+        let logger = MeterLogger::start(
+            SharedSink::default(),
+            LogFormat::Json,
+            Arc::new(MeterBroadcast::new()),
+            Duration::from_millis(1),
+        )
+        .expect("start logger");
+        thread::sleep(Duration::from_millis(10));
+        assert!(!logger.has_failed());
+        logger.stop();
     }
 
     #[test]
