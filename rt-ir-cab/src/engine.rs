@@ -31,7 +31,9 @@
 //! ```
 //!
 //! `w` and `b` are [`LinearRamp`]s, so state changes fade instead of cutting:
-//! `w` over the slot crossfade time, `b` over [`BYPASS_FADE_MS`].  Settled, an
+//! `w` over the slot crossfade time, `b` over [`BYPASS_FADE_MS`].  The
+//! continuous controls (`input_gain`, `mix`, `output_gain`) ramp too, over
+//! [`PARAM_SMOOTH_MS`], so host automation never steps them.  Settled, an
 //! empty / disabled slot passes `in · input_gain · output_gain` — **dry, never
 //! silent** — and full bypass copies the input through untouched.  The chain
 //! keeps running in both states so its history is never stale.
@@ -46,6 +48,11 @@ use rt_ir_plugin_core::{
 };
 
 use crate::params::{CabParams, MAX_IR_DURATION, NUM_SLOTS};
+
+/// Ramp time for gain and mix changes, in milliseconds.  The host hands the
+/// plugin one value per block; jumping to it at the block edge is "zipper
+/// noise" under automation, so the processor glides there instead.
+pub const PARAM_SMOOTH_MS: f32 = 10.0;
 
 /// A slot's IRs built into ready-to-run convolvers, one per output channel.
 ///
@@ -305,11 +312,17 @@ pub struct CabProcessor {
     block_size: usize,
     sample_rate: u32,
 
-    // Cached, audio-thread copies of the global parameters.
-    input_gain: f32,
-    output_gain: f32,
-    mix: f32,
+    // Audio-thread copies of the global parameters.  Gains and mix ramp
+    // over `smooth_samples` towards the latest host value.
+    input_gain: LinearRamp,
+    output_gain: LinearRamp,
+    mix: LinearRamp,
+    smooth_samples: usize,
     crossfade_samples: usize,
+    /// Cutoffs the biquads are tuned to, so coefficients (`sin`/`cos`) are
+    /// only recomputed when a frequency actually moves.
+    low_cut_hz: f32,
+    high_cut_hz: f32,
 
     /// Bypass amount: `0` = processed, `1` = input copied through.  Ramps
     /// over [`BYPASS_FADE_MS`] so toggling bypass never clicks.
@@ -343,10 +356,15 @@ impl CabProcessor {
             channels,
             block_size,
             sample_rate,
-            input_gain: 1.0,
-            output_gain: 1.0,
-            mix: params.mix,
+            // Start settled on the initial values: no ramp at construction.
+            input_gain: LinearRamp::new(db_to_gain(params.input_gain_db)),
+            output_gain: LinearRamp::new(db_to_gain(params.output_gain_db)),
+            mix: LinearRamp::new(params.mix.clamp(0.0, 1.0)),
+            smooth_samples: ms_to_samples(PARAM_SMOOTH_MS, sample_rate),
             crossfade_samples: ms_to_samples(params.crossfade_ms, sample_rate),
+            // The channels' biquads were built at these cutoffs.
+            low_cut_hz: params.low_cut_hz,
+            high_cut_hz: params.high_cut_hz,
             // Start settled in the configured state: no fade at construction.
             bypass: LinearRamp::new(if params.bypass { 1.0 } else { 0.0 }),
             bypass_fade_samples: ms_to_samples(BYPASS_FADE_MS, sample_rate),
@@ -359,23 +377,38 @@ impl CabProcessor {
         me
     }
 
-    /// Update the cached global parameters and per-channel filter cutoffs.
+    /// Update the global parameters and per-channel filter cutoffs.
     ///
-    /// Recomputes biquad coefficients in place (state-preserving, click-free).
+    /// Meant to be called every block with the latest host values: gains and
+    /// mix become ramp targets (an unchanged value leaves a running ramp
+    /// alone), and biquad coefficients are recomputed in place
+    /// (state-preserving) only when a cutoff differs from the current one.
     /// **Real-time safe** — no allocation.
     pub fn apply_params(&mut self, params: &CabParams) {
-        self.input_gain = db_to_gain(params.input_gain_db);
-        self.output_gain = db_to_gain(params.output_gain_db);
-        self.mix = params.mix.clamp(0.0, 1.0);
+        let smooth = self.smooth_samples;
+        self.input_gain
+            .set_target(db_to_gain(params.input_gain_db), smooth);
+        self.output_gain
+            .set_target(db_to_gain(params.output_gain_db), smooth);
+        self.mix.set_target(params.mix.clamp(0.0, 1.0), smooth);
         let bypass_target = if params.bypass { 1.0 } else { 0.0 };
         self.bypass
             .set_target(bypass_target, self.bypass_fade_samples);
         self.crossfade_samples = ms_to_samples(params.crossfade_ms, self.sample_rate);
-        for ch in &mut self.channels {
-            ch.low_cut
-                .set_high_pass(self.sample_rate, params.low_cut_hz, BUTTERWORTH_Q);
-            ch.high_cut
-                .set_low_pass(self.sample_rate, params.high_cut_hz, BUTTERWORTH_Q);
+
+        if params.low_cut_hz != self.low_cut_hz {
+            self.low_cut_hz = params.low_cut_hz;
+            for ch in &mut self.channels {
+                ch.low_cut
+                    .set_high_pass(self.sample_rate, self.low_cut_hz, BUTTERWORTH_Q);
+            }
+        }
+        if params.high_cut_hz != self.high_cut_hz {
+            self.high_cut_hz = params.high_cut_hz;
+            for ch in &mut self.channels {
+                ch.high_cut
+                    .set_low_pass(self.sample_rate, self.high_cut_hz, BUTTERWORTH_Q);
+            }
         }
     }
 
@@ -439,7 +472,6 @@ impl CabProcessor {
             .unwrap_or(0);
         debug_assert!(n <= self.block_size, "block exceeds block_size");
         let n = n.min(self.block_size);
-        let (ig, og, mix) = (self.input_gain, self.output_gain, self.mix);
 
         for (c, out) in outputs.iter_mut().enumerate() {
             let out = &mut out[..n];
@@ -449,9 +481,15 @@ impl CabProcessor {
             let ch = &mut self.channels[c];
             let (xg, hp, wet) = (&mut ch.xg[..n], &mut ch.hp[..n], &mut ch.wet[..n]);
 
+            // Every channel replays the same ramp trajectories from copies;
+            // the processor's ramps advance once, after the loop.
+            let mut input_gain = self.input_gain;
+            let (mut mix_ramp, mut output_gain) = (self.mix, self.output_gain);
+            let (mut bypass_ramp, mut wet_ramp) = (self.bypass, self.wet);
+
             // Input trim → dry reference.
             for (x, &i) in xg.iter_mut().zip(input.iter()) {
-                *x = i * ig;
+                *x = i * input_gain.next_value();
             }
 
             // hp = low-cut(dry); wet = high-cut(convolve(hp)).
@@ -460,9 +498,6 @@ impl CabProcessor {
             ch.xfade.process(hp, wet);
             ch.high_cut.process_block(wet);
 
-            // Every channel replays the same ramp trajectory from a copy; the
-            // processor's ramps advance once, after the loop.
-            let (mut bypass_ramp, mut wet_ramp) = (self.bypass, self.wet);
             for (((o, &dry), &wet), &raw) in
                 out.iter_mut().zip(xg.iter()).zip(wet.iter()).zip(input)
             {
@@ -470,14 +505,21 @@ impl CabProcessor {
                 // output trim, then the bypass blend.  At settled ramp ends
                 // the `0·x` terms vanish, so a dry slot is exactly `xg·og` and
                 // full bypass is exactly the input.
-                let wet_mix = mix * wet_ramp.next_value();
-                let processed = ((1.0 - wet_mix) * dry + wet_mix * wet) * og;
+                let wet_mix = mix_ramp.next_value() * wet_ramp.next_value();
+                let processed = ((1.0 - wet_mix) * dry + wet_mix * wet) * output_gain.next_value();
                 let bypass = bypass_ramp.next_value();
                 *o = (1.0 - bypass) * processed + bypass * raw;
             }
         }
-        self.bypass.advance(n);
-        self.wet.advance(n);
+        for ramp in [
+            &mut self.input_gain,
+            &mut self.mix,
+            &mut self.output_gain,
+            &mut self.bypass,
+            &mut self.wet,
+        ] {
+            ramp.advance(n);
+        }
     }
 
     /// Pull a new [`PreparedCab`] from the handoff (if any) and crossfade to it.
@@ -915,6 +957,132 @@ mod tests {
         // Settled: pure dry passthrough at unity gains.
         let tail = BLOCK * 29..;
         assert!(output[tail.clone()] == input[tail], "empty slot not dry");
+    }
+
+    /// Render a dry-slot tone whose params switch from `flat_params()` to
+    /// `after` at `SWITCH_BLOCK`, re-applying them every block like the host.
+    fn render_param_switch(after: CabParams, load_ir: bool) -> (Vec<f32>, Vec<f32>) {
+        let params = flat_params();
+        let (mut controller, mut proc) = CabController::new(BLOCK, SR, 2, &params);
+        if load_ir {
+            controller.load_slot(0, impulse_ir(2.0)).unwrap();
+            controller.activate(0);
+        }
+        let input = tone(BLOCK * 30);
+        let output = render(&mut proc, &input, |index, proc| {
+            proc.apply_params(if index >= SWITCH_BLOCK {
+                &after
+            } else {
+                &params
+            });
+        });
+        (input, output)
+    }
+
+    /// A +12 dB output-gain jump glides over `PARAM_SMOOTH_MS` instead of
+    /// stepping at the block edge, then lands exactly on the new gain.
+    #[test]
+    fn output_gain_change_is_smoothed() {
+        let after = CabParams {
+            output_gain_db: 12.0,
+            ..flat_params()
+        };
+        let (input, output) = render_param_switch(after, false);
+
+        // Unsmoothed, the crest would jump by 0.5·(3.98 − 1) ≈ 1.5.
+        let step = max_step(&output, BLOCK);
+        assert!(step < 0.04, "output-gain zipper: max step {step}");
+        let gain = db_to_gain(12.0);
+        let tail = BLOCK * 29..;
+        for (got, &raw) in output[tail.clone()].iter().zip(&input[tail]) {
+            assert_eq!(*got, raw * gain);
+        }
+    }
+
+    /// The input trim ramps too (it feeds both the dry reference and the
+    /// convolver), and settles on the exact target.
+    #[test]
+    fn input_gain_change_is_smoothed() {
+        let after = CabParams {
+            input_gain_db: 12.0,
+            ..flat_params()
+        };
+        let (input, output) = render_param_switch(after, false);
+
+        let step = max_step(&output, BLOCK);
+        assert!(step < 0.04, "input-gain zipper: max step {step}");
+        let gain = db_to_gain(12.0);
+        let tail = BLOCK * 29..;
+        for (got, &raw) in output[tail.clone()].iter().zip(&input[tail]) {
+            assert_eq!(*got, raw * gain);
+        }
+    }
+
+    /// Pulling mix from fully wet (cab ×2) to fully dry is a fade.
+    #[test]
+    fn mix_change_is_smoothed() {
+        let after = CabParams {
+            mix: 0.0,
+            ..flat_params()
+        };
+        let (input, output) = render_param_switch(after, true);
+
+        // Unsmoothed, the crest would drop from ≈ 1.0 to 0.5 in one sample.
+        let step = max_step(&output, BLOCK * 6);
+        assert!(step < 0.04, "mix zipper: max step {step}");
+        let tail = BLOCK * 29..;
+        assert!(output[tail.clone()] == input[tail], "mix 0 not dry");
+    }
+
+    /// The smoothing ramp is the documented length: halfway through it the
+    /// gain is halfway between the two values.
+    #[test]
+    fn gain_ramp_spans_param_smooth_time() {
+        let params = flat_params();
+        let (_controller, mut proc) = CabController::new(BLOCK, SR, 2, &params);
+        let ramp = ms_to_samples(PARAM_SMOOTH_MS, SR);
+        let target = db_to_gain(6.0);
+        proc.apply_params(&CabParams {
+            output_gain_db: 6.0,
+            ..params
+        });
+
+        // Whole blocks only: `render` emits `BLOCK` samples per chunk.
+        let length = ramp.div_ceil(BLOCK) * BLOCK + BLOCK;
+        let output = render(&mut proc, &vec![1.0f32; length], |_, _| {});
+        let expected_mid = 1.0 + (target - 1.0) * 0.5;
+        assert!((output[ramp / 2] - expected_mid).abs() < 1e-4);
+        assert!(output[..ramp].iter().all(|&s| s < target));
+        assert!(output[ramp..].iter().all(|&s| s == target));
+    }
+
+    /// Cutoffs are cached to skip redundant coefficient updates; a real
+    /// change must still retune both filters.
+    #[test]
+    fn cutoff_change_retunes_filters() {
+        let tuned = CabParams {
+            low_cut_hz: 400.0,
+            high_cut_hz: 3_000.0,
+            ..flat_params()
+        };
+        let build = |params: &CabParams| {
+            let (mut controller, proc) = CabController::new(BLOCK, SR, 2, params);
+            controller.load_slot(0, impulse_ir(1.0)).unwrap();
+            controller.activate(0);
+            (controller, proc)
+        };
+        let input: Vec<f32> = (0..BLOCK * 8)
+            .map(|n| ((n * 7919) % 101) as f32 / 101.0 - 0.5)
+            .collect();
+
+        let (_c1, mut reference) = build(&tuned);
+        let expected = render(&mut reference, &input, |_, _| {});
+
+        let (_c2, mut retuned) = build(&flat_params());
+        retuned.apply_params(&tuned);
+        let got = render(&mut retuned, &input, |_, proc| proc.apply_params(&tuned));
+
+        assert!(got == expected, "cutoff change not applied");
     }
 
     // ── Shared IR data ───────────────────────────────────────────────────────

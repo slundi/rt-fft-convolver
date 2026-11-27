@@ -626,7 +626,9 @@ impl Plugin for CabPlugin {
             context.execute_background(CabTask::Activate(slot as usize));
         }
 
-        // 3. Apply smoothed globals, then render (allocation-free).
+        // 3. Hand the latest globals to the processor (it ramps gains/mix and
+        //    retunes the EQ only on a cutoff change), then render
+        //    (allocation-free).
         let snapshot = self.params.snapshot();
         if let Some(adapter) = self.adapter.as_mut() {
             adapter.processor_mut().apply_params(&snapshot);
