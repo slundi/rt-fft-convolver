@@ -4,7 +4,7 @@ version = "0.1.0"
 authors = ["Sébastien LUNDI"]
 edition = "2024"
 license = "MIT"
-description = "Oversampled nonlinear-drive plugin (LV2 / CLAP / VST3) built on rt-drive-core.  See docs/Roadmap-02-oversampled-drive.md."
+description = "Oversampled nonlinear-drive plugin (CLAP / VST3) built on rt-drive-core.  See docs/Roadmap-02-oversampled-drive.md."
 repository = "https://codeberg.org/slundi/rt-fft-convolver"
 publish = false
 

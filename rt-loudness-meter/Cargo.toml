@@ -4,7 +4,7 @@ version = "0.1.0"
 authors = ["Sébastien LUNDI"]
 edition = "2024"
 license = "MIT"
-description = "EBU R128 / ITU-R BS.1770-4 loudness metering plugin (LV2 / CLAP / VST3) built on rt-loudness-core: momentary / short-term / integrated LUFS, LRA, true-peak and sample-peak, with delivery-target compliance and off-RT CSV/JSON logging.  See docs/Roadmap-10-loudness-metering.md."
+description = "EBU R128 / ITU-R BS.1770-4 loudness metering plugin (CLAP / VST3) built on rt-loudness-core: momentary / short-term / integrated LUFS, LRA, true-peak and sample-peak, with delivery-target compliance and off-RT CSV/JSON logging.  See docs/Roadmap-10-loudness-metering.md."
 repository = "https://codeberg.org/slundi/rt-fft-convolver"
 publish = false
 

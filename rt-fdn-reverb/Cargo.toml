@@ -4,7 +4,7 @@ version = "0.1.0"
 authors = ["Sébastien LUNDI"]
 edition = "2024"
 license = "MIT"
-description = "Algorithmic Feedback Delay Network reverb plugin (LV2 / CLAP / VST3) built on rt-fdn-core.  Eight modulated true-stereo spaces with per-preset crossfade, pre-delay, wet-bus EQ, stereo width, freeze and MIDI recall.  See docs/Roadmap-05-fdn-reverb.md."
+description = "Algorithmic Feedback Delay Network reverb plugin (CLAP / VST3) built on rt-fdn-core.  Eight modulated true-stereo spaces with per-preset crossfade, pre-delay, wet-bus EQ, stereo width, freeze and MIDI recall.  See docs/Roadmap-05-fdn-reverb.md."
 repository = "https://codeberg.org/slundi/rt-fft-convolver"
 publish = false
 

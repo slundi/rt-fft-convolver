@@ -52,15 +52,15 @@ thread. Pattern (`rt-limiter`, `rt-vox`):
 The `gui` build links GL/X11/xcb/wayland. This machine/devshell may lack them,
 so use the wrapper recipe (added to the justfile):
 ```sh
-just check-gui rt-<name>      # nix devshell + cargo clippy --features gui
+just check-gui rt-<name>      # flake `gui` devshell + cargo clippy --features gui
 ```
 Equivalent raw command if `just` is unavailable:
 ```sh
-nix develop --impure --expr 'let pkgs = (builtins.getFlake "nixpkgs").legacyPackages.${builtins.currentSystem}; in pkgs.mkShell { nativeBuildInputs = [ pkgs.pkg-config ]; buildInputs = [ pkgs.libGL pkgs.xorg.libX11 pkgs.xorg.libxcb pkgs.xorg.libXcursor pkgs.xorg.libXrandr pkgs.xorg.libXi pkgs.libxkbcommon pkgs.wayland ]; }' \
-  --command cargo clippy -p rt-<name> --features gui -- -D warnings
+nix develop .#gui --command cargo clippy -p rt-<name> --features gui -- -D warnings
 ```
 Missing `xcb.pc` / `x11-xcb` / `gl.pc` errors mean a lib is missing from
-`buildInputs` — `libxcb` and `libglvnd`(→`libGL`) are the ones usually forgotten.
+`guiLibs` in `flake.nix` — `libxcb` and `libglvnd`(→`libGL`) are the ones
+usually forgotten.
 
 ## 6. Finish
 - `cargo test -p rt-<name>` (ui.rs tests run in the default build).

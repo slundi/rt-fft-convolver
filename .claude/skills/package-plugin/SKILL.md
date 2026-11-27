@@ -1,6 +1,6 @@
 ---
 name: package-plugin
-description: Work through Phase 5 (Packaging & release) for a plugin — CLAP/VST3 bundling via NIH-plug's xtask, per-platform archives, Debian/macOS/Windows installers, preset banks, and the Codeberg release flow. Use for any roadmap "Phase 5: Packaging & release" section or when asked to bundle/package/release a plugin.
+description: Work through Phase 5 (Packaging & release) for a plugin — CLAP/VST3 bundling via NIH-plug's xtask, per-platform archives, Debian/macOS/Windows installers, preset banks, cross-target builds, and the Codeberg + GitHub release flow. Use for any roadmap "Phase 5: Packaging & release" section or when asked to bundle/package/release a plugin.
 ---
 
 # Phase 5: packaging & release
@@ -20,16 +20,19 @@ Before bundling, the plugin must be known to the tooling:
 just bundle rt-<name>        # one plugin, with the egui editor (needs X11/GL)
 just bundle-all              # every plugin in `plugins`, with editor
 just bundle-headless         # every plugin, no editor (no system libs) → --features nih
-just bundle-cross rt-<name> aarch64-unknown-linux-gnu
+just bundle-target aarch64-unknown-linux-gnu   # every plugin for one triple (clears target/bundled)
 ```
 Under the hood: `cargo xtask bundle <p> --release --features gui` (see
-`xtask/src/main.rs` → `nih_plug_xtask`).
+`xtask/src/main.rs` → `nice_plug_xtask`). Cross targets
+(`aarch64-unknown-linux-gnu`, `x86_64-pc-windows-gnu`) need the linkers from
+`nix develop .#release`; macOS can't be cross-built from Linux (CI builds it).
 
 ## 2. Archives, checksums, installers
 ```sh
 just checksums               # SHA256SUMS of every bundle
-just package <version>       # stage per-platform archive (+ .deb on Linux) → dist/
-just deb <version>           # Debian package from target/bundled
+just package <version> [triple]   # archive of target/bundled (+ .deb for Linux) → dist/
+just deb <version> [arm64]   # Debian package from target/bundled
+just dist <version>          # bundle-target + package for every `release_targets` triple
 ```
 Scripts: `packaging/package.sh`, `packaging/build-deb.sh`,
 `packaging/checksums.sh`, `packaging/macos/build-pkg.sh` (signed `.pkg`),
@@ -39,7 +42,7 @@ Scripts: `packaging/package.sh`, `packaging/build-deb.sh`,
 Linux x86_64 + aarch64, macOS universal, Windows x86_64. Local mirrors:
 `just ci` (core, no system libs), `just ci-gui` (where X11/GL exist),
 `just ci-local` (full pipeline through `nix develop`). The GUI bundle needs the
-GL/X11 libs — on a bare machine, reuse the `just check-gui` devshell approach.
+GL/X11 libs — on a bare machine, use `nix develop .#gui` (or `.#release`).
 
 ## 4. Presets
 Each roadmap's Phase 5 lists a named preset bank (e.g. limiter: mastering /
@@ -51,11 +54,15 @@ Add a user manual under `docs/manual-<name>.md` (see `docs/manual-cab.md`,
 `docs/manual-reverb.md`) — mode-selection guide, control reference, and any
 routing diagram the roadmap calls for.
 
-## 6. Release (Codeberg)
+## 6. Release (Codeberg + GitHub)
 ```sh
 just changelog               # git-cliff → CHANGELOG.md (commit before tagging)
-just tag v1.2.3              # annotated tag → triggers the release workflow
-just release v1.2.3          # package + publish assets via the Forgejo API (needs CODEBERG_TOKEN)
+nix develop .#release --command just release v1.2.3
 ```
+`release` runs `just dist` for every `release_targets` triple, tags + pushes to
+both remotes (`just tag`), publishes `dist/*` to Codeberg (Forgejo API, needs
+`CODEBERG_TOKEN`) and to GitHub (`gh`, skipped if not authenticated). The tag
+push starts `.github/workflows/release.yaml`, which attaches the macOS archive
+to the GitHub release.
 Commits must be conventional (git-cliff builds the changelog from them).
 End release/PR bodies with the standard Co-Authored-By / Generated-with lines.

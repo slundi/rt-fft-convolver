@@ -4,7 +4,7 @@ version = "0.1.0"
 authors = ["Sébastien LUNDI"]
 edition = "2024"
 license = "MIT"
-description = "Real-time spectral (STFT) processing plugin (LV2 / CLAP / VST3) built on rt-spectral-core.  Learn-seeded Wiener denoise, spectral gate / compressor, time-domain hum-notch and click-repair.  See docs/Roadmap-04-spectral-processing.md."
+description = "Real-time spectral (STFT) processing plugin (CLAP / VST3) built on rt-spectral-core.  Learn-seeded Wiener denoise, spectral gate / compressor, time-domain hum-notch and click-repair.  See docs/Roadmap-04-spectral-processing.md."
 repository = "https://codeberg.org/slundi/rt-fft-convolver"
 publish = false
 

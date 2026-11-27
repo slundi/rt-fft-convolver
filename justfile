@@ -9,6 +9,12 @@
 plugins := "rt-ir-cab rt-ir-reverb rt-adaptive rt-drive rt-fdn-reverb rt-limiter rt-loudness-meter rt-neural-amp rt-multiband rt-physical rt-pitch rt-spectral rt-vox"
 # Feature set for a shipping build (includes the egui editor → needs X11/OpenGL).
 gui_features := "gui"
+# Targets `just release` builds locally (cross linkers: `nix develop .#release`).
+# macOS can't be cross-built from Linux; the GitHub release workflow adds it.
+release_targets := "x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-gnu"
+# Remotes the release tag is pushed to: Codeberg (origin) and the GitHub mirror.
+codeberg_remote := "origin"
+github_remote := "Github"
 
 # --- Development ---
 
@@ -44,10 +50,10 @@ lint-gui:
         cargo clippy -p "$p" --features {{gui_features}} -- -D warnings
     done
 
-# Clippy a plugin's egui editor in an ad-hoc Nix devshell that supplies the
-# GL/X11/xcb/wayland dev libs the `gui` feature needs. Usage: just check-gui rt-vox
+# Clippy a plugin's egui editor in the flake's `gui` devshell, which supplies the
+# GL/X11/xcb/wayland libs the `gui` feature needs. Usage: just check-gui rt-vox
 check-gui plugin:
-    nix develop --impure --expr 'let pkgs = (builtins.getFlake "nixpkgs").legacyPackages.${builtins.currentSystem}; in pkgs.mkShell { nativeBuildInputs = [ pkgs.pkg-config ]; buildInputs = [ pkgs.libGL pkgs.xorg.libX11 pkgs.xorg.libxcb pkgs.xorg.libXcursor pkgs.xorg.libXrandr pkgs.xorg.libXi pkgs.libxkbcommon pkgs.wayland ]; }' --command cargo clippy -p {{plugin}} --features {{gui_features}} -- -D warnings
+    nix develop .#gui --command cargo clippy -p {{plugin}} --features {{gui_features}} -- -D warnings
 
 # Format all code.
 fmt:
@@ -99,10 +105,23 @@ bundle-headless:
         cargo xtask bundle "$p" --release --features nih
     done
 
-# Bundle a plugin for a cross target (needs `cross` + the target's X11/GL libs).
-# Usage: just bundle-cross rt-ir-cab aarch64-unknown-linux-gnu
-bundle-cross plugin target:
-    cargo xtask bundle {{plugin}} --release --features {{gui_features}} --target {{target}}
+# Bundle every plugin (with editor) for one target triple.  target/bundled is
+# shared by all targets, so it is cleared first.  Cross targets need the linkers
+# from `nix develop .#release`.
+# Usage: just bundle-target x86_64-pc-windows-gnu
+bundle-target target:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    host=$(rustc -vV | sed -n 's/^host: //p')
+    linker_var="CARGO_TARGET_$(echo "{{target}}" | tr 'a-z-' 'A-Z_')_LINKER"
+    if [ "{{target}}" != "$host" ] && [ -z "${!linker_var:-}" ]; then
+        echo "bundle-target: \$$linker_var is unset — run inside 'nix develop .#release'" >&2
+        exit 1
+    fi
+    rm -rf target/bundled
+    for p in {{plugins}}; do
+        cargo xtask bundle "$p" --release --features {{gui_features}} --target {{target}}
+    done
 
 # --- Packaging ---
 
@@ -111,14 +130,27 @@ checksums:
     packaging/checksums.sh
 
 # Build a Debian package from the bundles in target/bundled.
-# Usage: just deb 0.1.0
-deb version="0.1.0":
-    packaging/build-deb.sh "{{version}}"
+# Usage: just deb 0.1.0 [arm64]
+deb version="0.1.0" arch="":
+    packaging/build-deb.sh "{{version}}" {{arch}}
 
-# Stage a per-platform release archive (+ deb on Linux) into dist/.
-# Usage: just package 0.1.0
-package version="0.1.0":
-    packaging/package.sh "{{version}}"
+# Stage a release archive (+ deb for Linux targets) of target/bundled into dist/.
+# TARGET is the triple the bundles were built for (default: the host).
+# Usage: just package 0.1.0 [aarch64-unknown-linux-gnu]
+package version="0.1.0" target="":
+    packaging/package.sh "{{version}}" {{target}}
+
+# Bundle + package every target into a fresh dist/ (no publishing).
+# Run inside `nix develop .#release`.  Usage: just dist 0.1.0
+dist version targets=release_targets:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rm -rf dist
+    for t in {{targets}}; do
+        echo "==> Building $t..."
+        just bundle-target "$t"
+        packaging/package.sh "{{version}}" "$t"
+    done
 
 # --- CI ---
 
@@ -157,56 +189,84 @@ changelog:
 changelog-unreleased:
     git cliff --unreleased
 
-# Create and push an annotated release tag, triggering the release workflow.
+# Create (if missing) an annotated release tag and push it to Codeberg and the
+# GitHub mirror.  On GitHub the tag starts the release workflow (macOS build).
 # Usage: just tag v1.2.3
 tag VERSION:
-    git tag -a {{VERSION}} -m "Release {{VERSION}}"
-    git push origin {{VERSION}}
-    @echo "Pushed tag {{VERSION}} — the release workflow will start on Codeberg"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    git rev-parse -q --verify "refs/tags/{{VERSION}}" >/dev/null \
+        || git tag -a "{{VERSION}}" -m "Release {{VERSION}}"
+    git push {{codeberg_remote}} "{{VERSION}}"
+    if git remote get-url {{github_remote}} >/dev/null 2>&1; then
+        git push {{github_remote}} "{{VERSION}}"
+    fi
 
-# Package native bundles and publish a release to Codeberg via the Forgejo API.
-# Requires: CODEBERG_TOKEN, xh, jq. Cross-OS artifacts come from the CI matrix;
-# this publishes whatever is staged in dist/ (defaults to the host platform).
-# Usage: just release v1.2.3
-release VERSION:
+# Build every target locally, tag, and publish the release to Codeberg (Forgejo
+# API) and GitHub (`gh`, skipped when not installed/authenticated).  The GitHub
+# release workflow later attaches the macOS archive to the same release.
+# Run inside `nix develop .#release`.  Requires CODEBERG_TOKEN.
+# Usage: just release v1.2.3 [targets]
+release VERSION targets=release_targets:
     #!/usr/bin/env bash
     set -euo pipefail
     : "${CODEBERG_TOKEN:?Set CODEBERG_TOKEN to a Codeberg API token}"
 
-    remote=$(git remote get-url origin)
-    repo_path="${remote#https://codeberg.org/}"
-    repo_path="${repo_path#git@codeberg.org:}"
-    repo_path="${repo_path%.git}"
+    # owner/repo from https://, ssh:// or scp-style remote URLs.
+    repo_slug() {
+        git remote get-url "$1" | sed -E "s#^(https://|ssh://)?([^@/]+@)?$2[:/]##; s#\.git\$##"
+    }
+    codeberg_repo=$(repo_slug {{codeberg_remote}} codeberg.org)
 
-    version_no_v="${VERSION#v}"
-    echo "==> Packaging {{VERSION}} for the host platform..."
-    packaging/package.sh "$version_no_v"
+    just dist "{{trim_start_match(VERSION, 'v')}}" "{{targets}}"
+    just tag "{{VERSION}}"
 
     prerelease=false
     echo "{{VERSION}}" | grep -qE '(alpha|beta|rc)' && prerelease=true || true
-    notes=$(git cliff --unreleased --strip all 2>/dev/null || true)
+    # The tag now exists, so the release's commits are the latest tag's range.
+    notes=$(git cliff --latest --strip all 2>/dev/null || true)
 
     echo "==> Creating Codeberg release..."
-    release_id=$(xh -A bearer -a "$CODEBERG_TOKEN" \
-        POST "https://codeberg.org/api/v1/repos/${repo_path}/releases" \
+    release_id=$(xh --check-status -A bearer -a "$CODEBERG_TOKEN" \
+        POST "https://codeberg.org/api/v1/repos/${codeberg_repo}/releases" \
         tag_name="{{VERSION}}" \
         name="{{VERSION}}" \
         body="$notes" \
         draft:=false \
         prerelease:=$prerelease \
-        | jq '.id')
+        | jaq -er '.id')
 
     echo "==> Uploading assets (release id: ${release_id})..."
     for f in dist/*; do
         [ -f "$f" ] || continue
         echo "  -> $(basename "$f")"
-        xh -A bearer -a "$CODEBERG_TOKEN" -f \
-            POST "https://codeberg.org/api/v1/repos/${repo_path}/releases/${release_id}/assets" \
+        xh --check-status --quiet -A bearer -a "$CODEBERG_TOKEN" -f \
+            POST "https://codeberg.org/api/v1/repos/${codeberg_repo}/releases/${release_id}/assets" \
             "attachment@${f}"
     done
+    echo "Released: https://codeberg.org/${codeberg_repo}/releases/tag/{{VERSION}}"
 
-    echo ""
-    echo "Released: https://codeberg.org/${repo_path}/releases/tag/{{VERSION}}"
+    if ! git remote get-url {{github_remote}} >/dev/null 2>&1; then
+        echo "No '{{github_remote}}' remote — skipping GitHub"
+    elif ! command -v gh >/dev/null || ! gh auth status >/dev/null 2>&1; then
+        echo "gh missing or not authenticated (gh auth login) — skipping GitHub"
+    else
+        github_repo=$(repo_slug {{github_remote}} github.com)
+        # The tag push already started the macOS workflow; if it won the race
+        # and created the release, add our assets to it instead.
+        if gh release view "{{VERSION}}" --repo "$github_repo" >/dev/null 2>&1; then
+            echo "==> Uploading to the existing GitHub release..."
+            gh release edit "{{VERSION}}" --repo "$github_repo" --notes "$notes" \
+                --prerelease="$prerelease"
+            gh release upload "{{VERSION}}" dist/* --repo "$github_repo" --clobber
+        else
+            echo "==> Creating GitHub release..."
+            gh release create "{{VERSION}}" dist/* --repo "$github_repo" \
+                --title "{{VERSION}}" --notes "$notes" --verify-tag \
+                --prerelease="$prerelease"
+        fi
+        echo "Released: https://github.com/${github_repo}/releases/tag/{{VERSION}}"
+    fi
 
 # --- Cleanup ---
 

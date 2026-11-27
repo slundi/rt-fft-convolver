@@ -4,7 +4,7 @@ version = "0.1.0"
 authors = ["Sébastien LUNDI"]
 edition = "2024"
 license = "MIT"
-description = "Physical-modelling instrument plugin (LV2 / CLAP / VST3) built on rt-physical-core.  Polyphonic extended Karplus-Strong plucked strings and a modal resonator bank, MIDI-driven or audio-excited, with body stereoisation.  See docs/Roadmap-06-physical-modeling.md."
+description = "Physical-modelling instrument plugin (CLAP / VST3) built on rt-physical-core.  Polyphonic extended Karplus-Strong plucked strings and a modal resonator bank, MIDI-driven or audio-excited, with body stereoisation.  See docs/Roadmap-06-physical-modeling.md."
 repository = "https://codeberg.org/slundi/rt-fft-convolver"
 publish = false
 

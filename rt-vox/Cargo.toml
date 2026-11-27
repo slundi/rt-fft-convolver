@@ -4,7 +4,7 @@ version = "0.1.0"
 authors = ["Sébastien LUNDI"]
 edition = "2024"
 license = "MIT"
-description = "Voice-processing plugin (LV2 / CLAP / VST3) built on rt-vox-core: a vocoder, a MIDI harmoniser, and an independent formant shifter in one plugin with a mode selector.  See docs/Roadmap-08-vocoder-harmonizer.md."
+description = "Voice-processing plugin (CLAP / VST3) built on rt-vox-core: a vocoder, a MIDI harmoniser, and an independent formant shifter in one plugin with a mode selector.  See docs/Roadmap-08-vocoder-harmonizer.md."
 repository = "https://codeberg.org/slundi/rt-fft-convolver"
 publish = false
 

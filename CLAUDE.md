@@ -98,7 +98,7 @@ procedures. The always-true rules:
 - **Tests.** Each `*-core` type gets unit tests with known IRs; each plugin ships
   the `tests/` triad (`integration.rs`, `rt_safety.rs`, `rt_alloc.rs`).
 - **Verify the GUI.** The `gui` feature links GL/X11 — check it with
-  `just check-gui rt-<name>` (an ad-hoc Nix devshell), not a bare
+  `just check-gui rt-<name>` (the flake's `gui` devshell), not a bare
   `cargo clippy --features gui`.
 - **Task runner.** `just` mirrors CI (`just ci`, `just lint`, `just test`,
   `just bundle`, …). Register new plugins in the `justfile` `plugins :=` list.

@@ -4,7 +4,7 @@ version = "0.1.0"
 authors = ["Sébastien LUNDI"]
 edition = "2024"
 license = "MIT"
-description = "Adaptive-filter plugin (LV2 / CLAP / VST3) built on rt-adaptive-core: a feedback suppressor, a mains-hum remover, and an NLMS echo canceller in one plugin with a mode selector.  See docs/Roadmap-09-adaptive-filters.md."
+description = "Adaptive-filter plugin (CLAP / VST3) built on rt-adaptive-core: a feedback suppressor, a mains-hum remover, and an NLMS echo canceller in one plugin with a mode selector.  See docs/Roadmap-09-adaptive-filters.md."
 repository = "https://codeberg.org/slundi/rt-fft-convolver"
 publish = false
 

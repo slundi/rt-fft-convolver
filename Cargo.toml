@@ -13,7 +13,7 @@ edition = "2024"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 # --- Workspace ---
-# The root crate stays the published convolution library.  The LV2/CLAP/VST3
+# The root crate stays the published convolution library.  The CLAP/VST3
 # IR plugins (see docs/Roadmap-lv2.md) and the neural amp modelling engine
 # + plugin (see docs/Roadmap-01-neural-amp.md, Phase 1) live as sibling
 # crates and depend on this crate as a path dependency.

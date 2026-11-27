@@ -29,10 +29,29 @@
         redhat.vscode-yaml
       ];
 
-      # Define the rust toolchain from your toml
+      # Define the rust toolchain from your toml (it also lists the cross targets)
       rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-    in {
-      devShells.default = pkgs.mkShell {
+
+      # Cross toolchains for `just release` / `just bundle-target`.  Only a
+      # linker is needed: egui-baseview dlopen()s X11/GL at runtime, so the
+      # bundles link nothing beyond libc/libm/libgcc (Linux) or the CRT (Windows).
+      winCross = pkgs.pkgsCross.mingwW64;
+      armCross = pkgs.pkgsCross.aarch64-multiplatform;
+
+      # The X11/GL/Wayland libs the `gui` feature loads at runtime; pkg-config
+      # lets x11-dl's build script locate them.
+      guiLibs = with pkgs; [
+        libGL
+        libx11
+        libxcb
+        libxcursor
+        libxrandr
+        libxi
+        libxkbcommon
+        wayland
+      ];
+
+      defaultShell = pkgs.mkShell {
         buildInputs = with pkgs; [
           rustToolchain
           cargo-dist
@@ -41,8 +60,14 @@
           cargo-audit
           cargo-deny
           cargo-llvm-cov # Coverage instrumentation via LLVM
+          cargo-watch # just watch
           grcov # Coverage report formatter (lcov, html, cobertura)
-          jaq # JSON processor (used by coverage-check)
+          jaq # JSON processor (coverage-check, release)
+          xh # HTTP client (release → Codeberg API)
+          git-cliff # Changelog + release notes
+          dprint # just fmt (Markdown/TOML/JSON)
+          nixfmt # just fmt (*.nix)
+          yamlfmt # just fmt (*.yaml)
           prek # pre-commit
           gitleaks # The compiled secret scanner or trufflehog or ripgrep
           just # Command runner
@@ -85,6 +110,44 @@
             prek install
           fi
         '';
+      };
+
+      # `nix develop .#gui` — default shell + the libs the egui editors need
+      # (just check-gui, lint-gui, bundle-all).
+      guiShell = pkgs.mkShell {
+        inputsFrom = [defaultShell];
+        nativeBuildInputs = [pkgs.pkg-config];
+        buildInputs = guiLibs;
+        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiLibs;
+      };
+    in {
+      devShells.default = defaultShell;
+      devShells.gui = guiShell;
+
+      # `nix develop .#release` — gui shell + cross linkers + packaging tools,
+      # so `just release` builds every target in `release_targets` locally.
+      # macOS cannot be cross-built from Linux (Apple SDK); CI builds it.
+      devShells.release = pkgs.mkShell {
+        inputsFrom = [guiShell];
+        buildInputs = [
+          pkgs.dpkg # dpkg-deb for the .deb
+          pkgs.patchelf # strip the Nix store RUNPATH from Linux bundles
+          pkgs.zip # Windows archive
+          pkgs.gh # GitHub release upload
+          winCross.stdenv.cc
+          armCross.stdenv.cc
+        ];
+
+        # Windows (MinGW-w64).  crt-static links libgcc + winpthread into the
+        # DLL so hosts don't need the MinGW runtime DLLs next to the plugin.
+        CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "${winCross.stdenv.cc}/bin/x86_64-w64-mingw32-cc";
+        CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "-C target-feature=+crt-static -L native=${winCross.windows.pthreads}/lib";
+        CC_x86_64_pc_windows_gnu = "${winCross.stdenv.cc}/bin/x86_64-w64-mingw32-cc";
+
+        # Linux aarch64.
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "${armCross.stdenv.cc}/bin/aarch64-unknown-linux-gnu-cc";
+        CC_aarch64_unknown_linux_gnu = "${armCross.stdenv.cc}/bin/aarch64-unknown-linux-gnu-cc";
+        PKG_CONFIG_ALLOW_CROSS = "1";
       };
     });
 }

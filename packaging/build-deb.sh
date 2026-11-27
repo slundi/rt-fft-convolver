@@ -2,12 +2,15 @@
 # Build a Debian package that installs the CLAP + VST3 bundles into the standard
 # system plugin paths.  Requires the bundles to already exist under
 # `target/bundled` (run `just bundle-all` first) and `dpkg-deb` on PATH.
+# ARCH is the Debian architecture of those bundles (default: the host's), so a
+# cross-built aarch64 set is packaged as `arm64`.
 #
 # LV2 note: NIH-plug exports CLAP + VST3 only.  An LV2 build would need a
 # CLAP→LV2 bridge; when one exists its `.lv2` bundle goes in /usr/lib/lv2.
 set -euo pipefail
 
-version="${1:?usage: build-deb.sh VERSION}"
+version="${1:?usage: build-deb.sh VERSION [ARCH]}"
+arch="${2:-$(dpkg --print-architecture 2>/dev/null || echo amd64)}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 bundled="$root/target/bundled"
 dist="$root/dist"
@@ -21,7 +24,6 @@ command -v dpkg-deb >/dev/null || {
     exit 1
 }
 
-arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
 pkgroot="$(mktemp -d)"
 trap 'rm -rf "$pkgroot"' EXIT
 
@@ -37,9 +39,10 @@ Priority: optional
 Architecture: ${arch}
 Maintainer: Sébastien Lundi <slundi@stamus-networks.com>
 Depends: libc6, libgl1, libx11-6
-Description: rt-ir-cab & rt-ir-reverb convolution plugins (CLAP + VST3)
- Zero-latency guitar/bass cabinet simulator and a true-stereo convolution
- reverb, built on the rt-fft-convolver engine.
+Description: rt-* audio plugin suite (CLAP + VST3)
+ Cabinet simulator, convolution and FDN reverbs, drive, neural amp, limiter,
+ loudness meter, multiband compressor, pitch, spectral, voice, adaptive-filter
+ and physical-modelling plugins, built on the rt-fft-convolver engine.
 EOF
 
 mkdir -p "$dist"

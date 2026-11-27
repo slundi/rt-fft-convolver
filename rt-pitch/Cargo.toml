@@ -4,7 +4,7 @@ version = "0.1.0"
 authors = ["Sébastien LUNDI"]
 edition = "2024"
 license = "MIT"
-description = "Real-time pitch-shift / harmoniser plugin (LV2 / CLAP / VST3) built on rt-pitch-core.  Selectable phase-vocoder / WSOLA / PSOLA shifters, 8-slot preset bank with click-free crossfade.  See docs/Roadmap-03-pitch-shift.md."
+description = "Real-time pitch-shift / harmoniser plugin (CLAP / VST3) built on rt-pitch-core.  Selectable phase-vocoder / WSOLA / PSOLA shifters, 8-slot preset bank with click-free crossfade.  See docs/Roadmap-03-pitch-shift.md."
 repository = "https://codeberg.org/slundi/rt-fft-convolver"
 publish = false
 

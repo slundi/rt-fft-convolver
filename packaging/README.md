@@ -17,12 +17,36 @@ just bundle-headless     # CLAP + VST3, no editor (no system libraries)
 > **LV2:** NIH-plug exports CLAP and VST3 only.  An LV2 build needs a CLAP→LV2
 > bridge; the installers reserve `/usr/lib/lv2` (Linux) for when one is added.
 
+## Cross-target bundles
+
+`nix develop .#release` adds cross linkers on top of the GUI libs, so one Linux
+machine builds every target in the justfile's `release_targets`:
+
+| Target | Linker (from the flake) | Archive |
+|--------|-------------------------|---------|
+| `x86_64-unknown-linux-gnu` | host | `.tar.gz` + `amd64.deb` |
+| `aarch64-unknown-linux-gnu` | `pkgsCross.aarch64-multiplatform` | `.tar.gz` + `arm64.deb` |
+| `x86_64-pc-windows-gnu` | `pkgsCross.mingwW64` (CRT linked statically) | `.zip` |
+
+```sh
+nix develop .#release
+just bundle-target aarch64-unknown-linux-gnu   # clears target/bundled first
+```
+
+The editors `dlopen()` X11/GL at runtime, so cross builds need only a linker,
+not a target sysroot.  Linux bundles need glibc ≥ 2.35 (Ubuntu 22.04,
+Debian 12).  macOS can't be cross-built from Linux (Apple SDK); the GitHub
+release workflow builds it.
+
 ## Per-platform archives
 
 ```sh
-just package 0.1.0       # zip of the bundles for the host platform → dist/
-                         # (+ a .deb on Linux, + SHA256SUMS)
+just package 0.1.0 [triple]   # archive of target/bundled → dist/ (default: host)
+                              # (+ a .deb for Linux targets, + SHA256SUMS)
+just dist 0.1.0               # bundle-target + package for every release target
 ```
+
+`package.sh` strips the Nix-store `RUNPATH` from Linux bundles (`patchelf`).
 
 ## Installers
 
@@ -38,7 +62,19 @@ their scripts — fill in your Developer ID / certificate before shipping.
 
 ## Release
 
-CI (`.github/workflows/release.yaml`) builds the bundles on each OS runner,
-packages them, and attaches the archives + `SHA256SUMS` to the tag's release.
-Locally, `just release vX.Y.Z` publishes the host-platform archive to Codeberg
-(needs `CODEBERG_TOKEN`).
+```sh
+nix develop .#release --command just release vX.Y.Z
+```
+
+1. `just dist` builds and packages every `release_targets` triple into `dist/`.
+2. `just tag` creates the annotated tag and pushes it to `origin` (Codeberg)
+   and `Github`.
+3. The Codeberg release is created through the Forgejo API (needs
+   `CODEBERG_TOKEN`), notes from `git cliff --latest`, and `dist/*` uploaded.
+4. The same assets go to a GitHub release via `gh` (skipped when `gh` isn't
+   authenticated — run `gh auth login` once).
+
+The tag push also starts `.github/workflows/release.yaml` on GitHub, which
+builds macOS and attaches `rt-ir-plugins-*-macos-aarch64.tar.gz` +
+`SHA256SUMS-macos-aarch64` to the same release.  The Codeberg release has no
+macOS archive.

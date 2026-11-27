@@ -4,7 +4,7 @@ version = "0.1.0"
 authors = ["Sébastien LUNDI"]
 edition = "2024"
 license = "MIT"
-description = "True-peak look-ahead brick-wall limiter / maximiser plugin (LV2 / CLAP / VST3) built on rt-limiter-core.  See docs/Roadmap-07-true-peak-limiter.md."
+description = "True-peak look-ahead brick-wall limiter / maximiser plugin (CLAP / VST3) built on rt-limiter-core.  See docs/Roadmap-07-true-peak-limiter.md."
 repository = "https://codeberg.org/slundi/rt-fft-convolver"
 publish = false
 
