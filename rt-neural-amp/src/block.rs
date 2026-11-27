@@ -65,30 +65,32 @@ impl MonoBlockAdapter {
 
     /// Process a host mono channel **in place**.
     ///
-    /// Each sample is:
-    /// 1. Read (before overwrite, so aliased in/out buffers stay correct).
-    /// 2. Drained from the previously-rendered block into the host slot.
-    /// 3. Written into the pending-input block.
-    /// 4. When the pending block is full, render it and swap in the fresh
-    ///    output for the next drain.
+    /// The channel is walked in segments that end at the next block
+    /// boundary.  Each segment is:
+    /// 1. Copied into the pending-input block (before being overwritten, so
+    ///    aliased in/out buffers stay correct).
+    /// 2. Overwritten with the matching span of the previously-rendered block.
+    /// 3. When the pending block is full, it is rendered and becomes the
+    ///    next drain source.
     ///
     /// **Real-time safe** — no allocation.
     pub fn process_buffer(&mut self, channel: &mut [f32], params: &NeuralAmpParams) {
-        for cell in channel.iter_mut() {
-            // Read before overwrite so an aliased in/out buffer is safe.
-            let sample_in = *cell;
-            *cell = self.output_buf[self.cursor];
-            self.input_buf[self.cursor] = sample_in;
-            self.cursor += 1;
+        let mut start = 0;
+        while start < channel.len() {
+            let take = (self.block_size - self.cursor).min(channel.len() - start);
+            let host = start..start + take;
+            let block = self.cursor..self.cursor + take;
 
+            self.input_buf[block.clone()].copy_from_slice(&channel[host.clone()]);
+            channel[host].copy_from_slice(&self.output_buf[block]);
+
+            self.cursor += take;
+            start += take;
             if self.cursor == self.block_size {
-                // Full block: render and reset the cursor.  The freshly
-                // rendered samples become the next drain source.
-                //
-                // We read `input_buf` and write into `output_buf`, so a
-                // temporary swap avoids aliasing the two `&mut` borrows.
-                let (input_slice, output_slice) = (&self.input_buf[..], &mut self.output_buf[..]);
-                self.processor.process(input_slice, output_slice, params);
+                // `input_buf` and `output_buf` are distinct fields, so these
+                // simultaneous borrows are allowed and allocation-free.
+                self.processor
+                    .process(&self.input_buf, &mut self.output_buf, params);
                 self.cursor = 0;
             }
         }
@@ -143,5 +145,42 @@ mod tests {
                 "sample {index}: expected {expected}, got {produced}"
             );
         }
+    }
+
+    /// Host buffer sizes are invisible: one-sample buffers and uneven chunks
+    /// that straddle block boundaries (shorter, equal, longer than a block)
+    /// produce bit-identical output.
+    #[test]
+    fn host_buffer_size_does_not_change_output() {
+        let block_size = 16;
+        let params = NeuralAmpParams {
+            input_gain_db: -3.0,
+            output_gain_db: 2.0,
+            mix: 0.6,
+            ..NeuralAmpParams::default()
+        };
+        let stream: Vec<f32> = (0..block_size * 12)
+            .map(|index| (index as f32 * 0.17).sin() * 0.7)
+            .collect();
+
+        let render = |chunks: &[usize]| -> Vec<f32> {
+            let (_controller, processor) = NeuralAmpController::new(block_size, 48_000, &params);
+            let mut adapter = MonoBlockAdapter::new(processor, block_size);
+            let mut buffer = stream.clone();
+            let mut start = 0;
+            for &chunk in chunks.iter().cycle() {
+                if start == buffer.len() {
+                    break;
+                }
+                let end = (start + chunk).min(buffer.len());
+                adapter.process_buffer(&mut buffer[start..end], &params);
+                start = end;
+            }
+            buffer
+        };
+
+        let per_sample = render(&[1]);
+        assert_eq!(render(&[7, 16, 33, 5, 1, 64]), per_sample);
+        assert_eq!(render(&[block_size * 12]), per_sample);
     }
 }

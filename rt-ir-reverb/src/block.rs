@@ -55,22 +55,26 @@ impl StereoBlockAdapter {
             return;
         }
         let len = channels[0].len().min(channels[1].len());
+        let (left, right) = channels.split_at_mut(1);
+        let (left, right) = (&mut *left[0], &mut *right[0]);
 
-        // Index-based: each iteration touches both host channels *and* the
-        // internal fill/drain cursor, which an iterator zip would not clarify.
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..len {
-            // Read before overwriting so an in-place host buffer stays correct.
-            let li = channels[0][i];
-            let ri = channels[1][i];
+        // Work in segments that end at the next block boundary: whole-slice
+        // copies instead of six bounds-checked indexings per sample.
+        let mut start = 0;
+        while start < len {
+            let take = (self.block_size - self.pos).min(len - start);
+            let host = start..start + take;
+            let block = self.pos..self.pos + take;
 
-            channels[0][i] = self.out_l[self.pos];
-            channels[1][i] = self.out_r[self.pos];
+            // Stage the input before overwriting it (host buffers are in
+            // place), then drain the previously rendered block.
+            self.in_l[block.clone()].copy_from_slice(&left[host.clone()]);
+            self.in_r[block.clone()].copy_from_slice(&right[host.clone()]);
+            left[host.clone()].copy_from_slice(&self.out_l[block.clone()]);
+            right[host].copy_from_slice(&self.out_r[block]);
 
-            self.in_l[self.pos] = li;
-            self.in_r[self.pos] = ri;
-
-            self.pos += 1;
+            self.pos += take;
+            start += take;
             if self.pos == self.block_size {
                 // `proc` and the four scratch vecs are distinct fields → these
                 // simultaneous borrows are allowed and allocation-free.
@@ -126,5 +130,49 @@ mod tests {
             assert!((work_l[i] - input[i - BLOCK]).abs() < 1e-6, "L sample {i}");
             assert!((work_r[i] - input[i - BLOCK]).abs() < 1e-6, "R sample {i}");
         }
+    }
+
+    /// Host buffer sizes are invisible: with a real (multi-block) IR,
+    /// one-sample buffers and uneven chunks that straddle block boundaries
+    /// produce bit-identical stereo output.
+    #[test]
+    fn host_buffer_size_does_not_change_output() {
+        let params = ReverbParams {
+            crossfade_ms: 0.0,
+            ..ReverbParams::default()
+        };
+        let total = BLOCK * 20;
+        let in_l: Vec<f32> = (0..total).map(|n| (n as f32 * 0.21).sin()).collect();
+        let in_r: Vec<f32> = (0..total).map(|n| (n as f32 * 0.13).cos() * 0.5).collect();
+
+        let render = |chunks: &[usize]| -> (Vec<f32>, Vec<f32>) {
+            let (mut controller, proc) = ReverbController::new(BLOCK, SR, &params);
+            let ir: Vec<f32> = (0..BLOCK * 3).map(|k| 0.8f32.powi(k as i32)).collect();
+            controller
+                .load_slot(
+                    0,
+                    crate::core::PreparedIr::from_channels(vec![ir.clone(), ir], SR),
+                )
+                .unwrap();
+            controller.activate(0);
+            let mut adapter = StereoBlockAdapter::new(proc);
+            let (mut work_l, mut work_r) = (in_l.clone(), in_r.clone());
+            let mut start = 0;
+            for &chunk in chunks.iter().cycle() {
+                if start == total {
+                    break;
+                }
+                let end = (start + chunk).min(total);
+                let mut chans: [&mut [f32]; 2] = [&mut work_l[start..end], &mut work_r[start..end]];
+                adapter.process_buffer(&mut chans);
+                start = end;
+            }
+            (work_l, work_r)
+        };
+
+        let per_sample = render(&[1]);
+        assert!(per_sample.0.iter().any(|s| s.abs() > 0.1), "silent output");
+        assert_eq!(render(&[7, BLOCK, 33, 5, 1, BLOCK * 4]), per_sample);
+        assert_eq!(render(&[total]), per_sample);
     }
 }
