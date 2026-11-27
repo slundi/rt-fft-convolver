@@ -1,8 +1,10 @@
 //! Framework-agnostic DSP primitives for the cabinet plugin.
 
 pub mod biquad;
+pub mod ramp;
 
 pub use biquad::{BUTTERWORTH_Q, Biquad};
+pub use ramp::{BYPASS_FADE_MS, LinearRamp};
 
 /// Convert a gain in decibels to a linear amplitude multiplier.
 ///

@@ -19,26 +19,30 @@
 //!   slot its replacement came from.  The triple buffer carries it back to the
 //!   controller, whose next publishes drop it — never on the audio thread.
 //!
-//! # Signal chain (per output channel, cab active)
+//! # Signal chain (per output channel)
 //!
 //! ```text
-//! xg  = in · input_gain                 (dry reference)
-//! hp  = low_cut(xg)                      high-pass, pre-convolution
-//! wet = high_cut( convolve(hp) )         cab + low-pass, post-convolution
-//! out = ((1−mix)·xg + mix·wet) · output_gain
+//! xg   = in · input_gain                 (dry reference)
+//! hp   = low_cut(xg)                      high-pass, pre-convolution
+//! wet  = high_cut( convolve(hp) )         cab + low-pass, post-convolution
+//! m    = mix · w                          w: 1 = cab active, 0 = empty slot
+//! proc = ((1−m)·xg + m·wet) · output_gain
+//! out  = (1−b)·proc + b·in                b: 1 = host bypass
 //! ```
 //!
-//! With an empty / disabled slot the wet path is skipped and the channel
-//! passes `in · input_gain · output_gain` — **dry, never silent**.  Under host
-//! bypass the input is copied through untouched.
+//! `w` and `b` are [`LinearRamp`]s, so state changes fade instead of cutting:
+//! `w` over the slot crossfade time, `b` over [`BYPASS_FADE_MS`].  Settled, an
+//! empty / disabled slot passes `in · input_gain · output_gain` — **dry, never
+//! silent** — and full bypass copies the input through untouched.  The chain
+//! keeps running in both states so its history is never stale.
 
 use std::fs::File;
 use std::path::Path;
 
 use rt_fft_convolver::{HybridConvolver, LoadError, Mixer};
 use rt_ir_plugin_core::{
-    BUTTERWORTH_Q, Biquad, IrConsumer, IrPublisher, IrSlotBank, MidiRouter, PreparedIr, SlotError,
-    SlotEvent, db_to_gain, ir_handoff, ms_to_samples,
+    BUTTERWORTH_Q, BYPASS_FADE_MS, Biquad, IrConsumer, IrPublisher, IrSlotBank, LinearRamp,
+    MidiRouter, PreparedIr, SlotError, SlotEvent, db_to_gain, ir_handoff, ms_to_samples,
 };
 
 use crate::params::{CabParams, MAX_IR_DURATION, NUM_SLOTS};
@@ -262,8 +266,6 @@ struct CabChannel {
     xfade: rt_ir_plugin_core::SlotCrossfader<HybridConvolver>,
     low_cut: Biquad,
     high_cut: Biquad,
-    /// Whether the wet (cab) path is active; `false` = dry passthrough.
-    wet_enabled: bool,
     /// `input · input_gain` (dry reference).
     xg: Vec<f32>,
     /// High-passed input feeding the convolver.
@@ -279,7 +281,6 @@ impl CabChannel {
             xfade: rt_ir_plugin_core::SlotCrossfader::new(HybridConvolver::new(&[], block_size)),
             low_cut: Biquad::high_pass(sample_rate, params.low_cut_hz, BUTTERWORTH_Q),
             high_cut: Biquad::low_pass(sample_rate, params.high_cut_hz, BUTTERWORTH_Q),
-            wet_enabled: false,
             xg: vec![0.0; block_size],
             hp: vec![0.0; block_size],
             wet: vec![0.0; block_size],
@@ -298,8 +299,17 @@ pub struct CabProcessor {
     input_gain: f32,
     output_gain: f32,
     mix: f32,
-    bypass: bool,
     crossfade_samples: usize,
+
+    /// Bypass amount: `0` = processed, `1` = input copied through.  Ramps
+    /// over [`BYPASS_FADE_MS`] so toggling bypass never clicks.
+    bypass: LinearRamp,
+    /// Bypass fade length in samples.
+    bypass_fade_samples: usize,
+    /// Wet-path amount scaling `mix`: `1` = cab active, `0` = empty or
+    /// disabled slot (dry).  Ramps over the slot crossfade so switching to
+    /// or from an empty slot is a fade, not a cut.
+    wet: LinearRamp,
 
     // Read-only reporting.
     active_slot: usize,
@@ -326,8 +336,12 @@ impl CabProcessor {
             input_gain: 1.0,
             output_gain: 1.0,
             mix: params.mix,
-            bypass: params.bypass,
             crossfade_samples: ms_to_samples(params.crossfade_ms, sample_rate),
+            // Start settled in the configured state: no fade at construction.
+            bypass: LinearRamp::new(if params.bypass { 1.0 } else { 0.0 }),
+            bypass_fade_samples: ms_to_samples(BYPASS_FADE_MS, sample_rate),
+            // No cab until the first activation fades one in.
+            wet: LinearRamp::new(0.0),
             active_slot: params.current_slot,
             num_partitions: 0,
         };
@@ -343,7 +357,9 @@ impl CabProcessor {
         self.input_gain = db_to_gain(params.input_gain_db);
         self.output_gain = db_to_gain(params.output_gain_db);
         self.mix = params.mix.clamp(0.0, 1.0);
-        self.bypass = params.bypass;
+        let bypass_target = if params.bypass { 1.0 } else { 0.0 };
+        self.bypass
+            .set_target(bypass_target, self.bypass_fade_samples);
         self.crossfade_samples = ms_to_samples(params.crossfade_ms, self.sample_rate);
         for ch in &mut self.channels {
             ch.low_cut
@@ -387,6 +403,11 @@ impl CabProcessor {
     /// change from call to call.  The convolvers split it at partition
     /// boundaries internally, so the output has **zero latency**.
     ///
+    /// The whole chain runs on every call — also while bypassed or on an
+    /// empty slot — so convolver and filter state always describe the recent
+    /// input: un-bypassing or loading a slot never replays a stale tail.
+    /// Bypass and empty-slot changes are gain ramps, never hard cuts.
+    ///
     /// **Real-time safe** — no allocation, no locking.
     pub fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]]) {
         debug_assert!(!inputs.is_empty(), "need at least one input channel");
@@ -402,17 +423,12 @@ impl CabProcessor {
             .unwrap_or(0);
         debug_assert!(n <= self.block_size, "block exceeds block_size");
         let n = n.min(self.block_size);
-        let (ig, og, mix, bypass) = (self.input_gain, self.output_gain, self.mix, self.bypass);
+        let (ig, og, mix) = (self.input_gain, self.output_gain, self.mix);
 
         for (c, out) in outputs.iter_mut().enumerate() {
             let out = &mut out[..n];
             // Mono input feeds every output; stereo input maps 1:1.
             let input = &inputs[c.min(inputs.len() - 1)][..n];
-
-            if bypass {
-                out.copy_from_slice(input);
-                continue;
-            }
 
             let ch = &mut self.channels[c];
             let (xg, hp, wet) = (&mut ch.xg[..n], &mut ch.hp[..n], &mut ch.wet[..n]);
@@ -422,25 +438,30 @@ impl CabProcessor {
                 *x = i * ig;
             }
 
-            if !ch.wet_enabled {
-                // Empty / disabled slot: dry passthrough with the gain trims.
-                for (o, &x) in out.iter_mut().zip(xg.iter()) {
-                    *o = x * og;
-                }
-                continue;
-            }
-
             // hp = low-cut(dry); wet = high-cut(convolve(hp)).
             hp.copy_from_slice(xg);
             ch.low_cut.process_block(hp);
             ch.xfade.process(hp, wet);
             ch.high_cut.process_block(wet);
 
-            // Dry/wet blend, then output trim.
-            for ((o, &dry), &wet) in out.iter_mut().zip(xg.iter()).zip(wet.iter()) {
-                *o = ((1.0 - mix) * dry + mix * wet) * og;
+            // Every channel replays the same ramp trajectory from a copy; the
+            // processor's ramps advance once, after the loop.
+            let (mut bypass_ramp, mut wet_ramp) = (self.bypass, self.wet);
+            for (((o, &dry), &wet), &raw) in
+                out.iter_mut().zip(xg.iter()).zip(wet.iter()).zip(input)
+            {
+                // Dry/wet blend (mix scaled by the slot's wet amount), then
+                // output trim, then the bypass blend.  At settled ramp ends
+                // the `0·x` terms vanish, so a dry slot is exactly `xg·og` and
+                // full bypass is exactly the input.
+                let wet_mix = mix * wet_ramp.next_value();
+                let processed = ((1.0 - wet_mix) * dry + wet_mix * wet) * og;
+                let bypass = bypass_ramp.next_value();
+                *o = (1.0 - bypass) * processed + bypass * raw;
             }
         }
+        self.bypass.advance(n);
+        self.wet.advance(n);
     }
 
     /// Pull a new [`PreparedCab`] from the handoff (if any) and crossfade to it.
@@ -469,8 +490,12 @@ impl CabProcessor {
             if let Some(conv) = slot.take() {
                 *slot = ch.xfade.start_fade(conv, cross);
             }
-            ch.wet_enabled = !prepared.dry;
         }
+        // A dry payload carries silent convolvers, so the crossfader fades the
+        // old IR out; the wet amount ramps over the same span so the output
+        // lands on the dry signal (an empty slot never goes silent).
+        let wet_target = if prepared.dry { 0.0 } else { 1.0 };
+        self.wet.set_target(wet_target, cross);
     }
 }
 
@@ -739,5 +764,140 @@ mod tests {
         let payload = proc.consumer.current().expect("payload");
         assert_eq!(payload.channels.len(), 2);
         assert!(payload.channels.iter().all(Option::is_some));
+    }
+
+    // ── Click-free state changes ─────────────────────────────────────────────
+
+    /// Blocks rendered before the switch under test; the switch lands on the
+    /// sample `SWITCH_BLOCK * BLOCK`.
+    const SWITCH_BLOCK: usize = 10;
+
+    /// 100 Hz sine (amplitude 0.5) phased so the switch sample is a crest,
+    /// where a hard cut between two levels is largest.
+    fn tone(total: usize) -> Vec<f32> {
+        use std::f32::consts::{FRAC_PI_2, TAU};
+        let omega = TAU * 100.0 / SR as f32;
+        let phase = FRAC_PI_2 - omega * (SWITCH_BLOCK * BLOCK) as f32;
+        (0..total)
+            .map(|n| 0.5 * (omega * n as f32 + phase).sin())
+            .collect()
+    }
+
+    /// Largest sample-to-sample jump from `start` on.  The tone alone moves
+    /// at most ≈ 2π·100/48000 ≈ 0.013 per sample (×2 through the IR).
+    fn max_step(signal: &[f32], start: usize) -> f32 {
+        signal[start..]
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    /// Render `blocks` blocks of `input`, calling `before_block` first.
+    fn render(
+        proc: &mut CabProcessor,
+        input: &[f32],
+        mut before_block: impl FnMut(usize, &mut CabProcessor),
+    ) -> Vec<f32> {
+        let mut output = Vec::with_capacity(input.len());
+        for (index, block) in input.chunks(BLOCK).enumerate() {
+            before_block(index, proc);
+            output.extend_from_slice(&run_block(proc, block));
+        }
+        output
+    }
+
+    /// Toggling bypass fades over a few ms instead of jumping, and once the
+    /// fade has settled the output is the input, bit for bit.
+    #[test]
+    fn bypass_toggle_is_click_free_and_exact_once_settled() {
+        let params = flat_params();
+        let (mut controller, mut proc) = CabController::new(BLOCK, SR, 2, &params);
+        controller.load_slot(0, impulse_ir(2.0)).unwrap();
+        controller.activate(0);
+
+        let input = tone(BLOCK * 30);
+        let output = render(&mut proc, &input, |index, proc| {
+            if index == SWITCH_BLOCK {
+                proc.apply_params(&CabParams {
+                    bypass: true,
+                    ..flat_params()
+                });
+            }
+        });
+
+        let step = max_step(&output, BLOCK);
+        assert!(step < 0.04, "bypass click: max step {step}");
+        let tail = BLOCK * 29..;
+        assert!(
+            output[tail.clone()] == input[tail],
+            "settled bypass not exact"
+        );
+    }
+
+    /// The convolver keeps running while bypassed, so leaving bypass resumes
+    /// exactly where a never-bypassed cab would be — no stale tail from
+    /// before the bypass.
+    #[test]
+    fn leaving_bypass_resumes_without_stale_tail() {
+        let params = flat_params();
+        let ir: Vec<f32> = (0..BLOCK * 6)
+            .map(|k| 0.97f32.powi(k as i32) * if k % 3 == 0 { 1.0 } else { -0.4 })
+            .collect();
+        let build = || {
+            let (mut controller, proc) = CabController::new(BLOCK, SR, 2, &params);
+            controller
+                .load_slot(0, PreparedIr::from_channels(vec![ir.clone()], SR))
+                .unwrap();
+            controller.activate(0);
+            (controller, proc)
+        };
+        let input: Vec<f32> = (0..BLOCK * 40)
+            .map(|n| ((n * 7919) % 101) as f32 / 101.0 - 0.5)
+            .collect();
+
+        let (_c1, mut reference) = build();
+        let expected = render(&mut reference, &input, |_, _| {});
+
+        let (_c2, mut toggled) = build();
+        let got = render(&mut toggled, &input, |index, proc| {
+            let bypass = (5..15).contains(&index);
+            proc.apply_params(&CabParams {
+                bypass,
+                ..flat_params()
+            });
+        });
+
+        // Bypass fade (10 ms = 480 samples) has long settled by block 30.
+        let settled = BLOCK * 30..;
+        assert!(
+            got[settled.clone()] == expected[settled],
+            "stale state after bypass"
+        );
+    }
+
+    /// Switching from an IR to an empty slot crossfades to the dry signal
+    /// instead of cutting the wet path at the start of the fade.
+    #[test]
+    fn switch_to_empty_slot_fades_to_dry() {
+        let params = CabParams {
+            crossfade_ms: 5.0, // 240 samples
+            ..flat_params()
+        };
+        let (mut controller, mut proc) = CabController::new(BLOCK, SR, 2, &params);
+        controller.load_slot(0, impulse_ir(2.0)).unwrap();
+        controller.activate(0);
+
+        let input = tone(BLOCK * 30);
+        let output = render(&mut proc, &input, |index, _| {
+            if index == SWITCH_BLOCK {
+                controller.activate(1); // empty slot → dry
+            }
+        });
+
+        let step = max_step(&output, BLOCK * 6);
+        assert!(step < 0.04, "empty-slot click: max step {step}");
+        // Settled: pure dry passthrough at unity gains.
+        let tail = BLOCK * 29..;
+        assert!(output[tail.clone()] == input[tail], "empty slot not dry");
     }
 }

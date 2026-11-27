@@ -17,19 +17,23 @@
 //! wet      = convolve(pd)                      stereo / true-stereo IR
 //! wet      = high_cut(low_cut(wet))            wet-only EQ
 //! wet      = width(wet)                        stereo-width (M/S)
-//! out      = dry_gain·in + wet_gain·wet        independent faders
+//! mix      = dry_gain·in + wet_gain·wet        independent faders
+//! out      = (1−b)·mix + b·in                  b: 1 = host bypass
 //! ```
 //!
-//! An empty / disabled slot drops the wet path (`out = dry_gain·in`).  Host
-//! bypass copies the input through untouched.
+//! An empty / disabled slot crossfades to a **silent** convolver, so the wet
+//! path fades out over the slot crossfade time and settles on
+//! `out = dry_gain·in`.  Bypass `b` is a [`LinearRamp`] over
+//! [`BYPASS_FADE_MS`]; settled, it copies the input through untouched.  The
+//! wet chain keeps running in every state, so its history is never stale.
 
 use std::fs::File;
 use std::path::Path;
 
 use rt_fft_convolver::{LoadError, StereoConvolver, TrueStereoConvolver};
 use rt_ir_plugin_core::{
-    BUTTERWORTH_Q, Biquad, IrConsumer, IrPublisher, IrSlotBank, MidiRouter, PreparedIr, SlotError,
-    SlotEvent, ir_handoff, ms_to_samples,
+    BUTTERWORTH_Q, BYPASS_FADE_MS, Biquad, IrConsumer, IrPublisher, IrSlotBank, LinearRamp,
+    MidiRouter, PreparedIr, SlotError, SlotEvent, ir_handoff, ms_to_samples,
 };
 
 use crate::convolver::{ReverbConvolver, StereoSlotCrossfader};
@@ -38,12 +42,11 @@ use crate::params::{MAX_IR_DURATION, NUM_SLOTS, PREDELAY_MS_RANGE, ReverbParams}
 
 /// A slot's IR built into a ready-to-run stereo convolver.
 pub struct PreparedReverb {
-    /// The built convolver, or `None` for a dry (empty / disabled) activation.
-    /// On arrival the processor swaps it into the crossfader and puts the
-    /// retired convolver (if any) back here for the controller to drop.
+    /// The built convolver — a silent one for an empty / disabled slot, so
+    /// the wet path fades out through the crossfader instead of cutting.  On
+    /// arrival the processor swaps it into the crossfader and puts the retired
+    /// convolver (if any) back here for the controller to drop.
     conv: Option<ReverbConvolver>,
-    /// `true` when the source slot was empty or disabled → render dry.
-    dry: bool,
     /// Source slot index (for read-only reporting).
     slot: usize,
     /// Tail partition count (for the CPU meter).
@@ -188,9 +191,11 @@ impl ReverbController {
                 .is_some_and(|ir| !ir.is_empty() && ir.num_channels() > 0);
 
         if !usable {
+            // A silent convolver (built here, off the audio thread): fading to
+            // it fades the wet path out, and leaves nothing to ring later.
+            let silent = StereoConvolver::new(&[], &[], self.block_size);
             return PreparedReverb {
-                conv: None,
-                dry: true,
+                conv: Some(ReverbConvolver::Stereo(silent)),
                 slot,
                 partitions: 0,
             };
@@ -202,7 +207,6 @@ impl ReverbController {
         let partitions = tail_len.div_ceil(self.block_size);
         PreparedReverb {
             conv: Some(conv),
-            dry: false,
             slot,
             partitions,
         }
@@ -282,9 +286,13 @@ pub struct ReverbProcessor {
     dry_gain: f32,
     wet_gain: f32,
     width: f32,
-    bypass: bool,
     crossfade_samples: usize,
-    wet_enabled: bool,
+
+    /// Bypass amount: `0` = processed, `1` = input copied through.  Ramps
+    /// over [`BYPASS_FADE_MS`] so toggling bypass never clicks.
+    bypass: LinearRamp,
+    /// Bypass fade length in samples.
+    bypass_fade_samples: usize,
 
     // Scratch (all `block_size`).
     pd_l: Vec<f32>,
@@ -323,9 +331,10 @@ impl ReverbProcessor {
                 dry_gain: 1.0,
                 wet_gain: 1.0,
                 width: params.width,
-                bypass: params.bypass,
                 crossfade_samples: 0,
-                wet_enabled: false,
+                // Start settled in the configured state: no fade at construction.
+                bypass: LinearRamp::new(if params.bypass { 1.0 } else { 0.0 }),
+                bypass_fade_samples: ms_to_samples(BYPASS_FADE_MS, sample_rate),
                 pd_l: vec![0.0; block_size],
                 pd_r: vec![0.0; block_size],
                 wet_l: vec![0.0; block_size],
@@ -368,7 +377,9 @@ impl ReverbProcessor {
         self.dry_gain = fader_gain(params.dry_db);
         self.wet_gain = fader_gain(params.wet_db);
         self.width = params.width.clamp(0.0, 2.0);
-        self.bypass = params.bypass;
+        let bypass_target = if params.bypass { 1.0 } else { 0.0 };
+        self.bypass
+            .set_target(bypass_target, self.bypass_fade_samples);
         self.crossfade_samples = ms_to_samples(params.crossfade_ms, self.sample_rate);
 
         let pd = ms_to_samples(params.predelay_ms, self.sample_rate);
@@ -387,15 +398,14 @@ impl ReverbProcessor {
 
     /// Render one stereo block.  All four slices must be `block_size` long.
     ///
+    /// The whole wet chain runs on every call — also while bypassed or on an
+    /// empty slot (whose silent convolver costs next to nothing) — so the
+    /// pre-delay, convolver and filters always describe the recent input:
+    /// leaving bypass or loading a slot never replays a stale tail.
+    ///
     /// **Real-time safe** — no allocation, no locking.
     pub fn process(&mut self, in_l: &[f32], in_r: &[f32], out_l: &mut [f32], out_r: &mut [f32]) {
         self.poll_activation();
-
-        if self.bypass {
-            out_l.copy_from_slice(in_l);
-            out_r.copy_from_slice(in_r);
-            return;
-        }
 
         let n = self.block_size;
         // Pre-delay the wet input (dry uses the original signal).
@@ -406,15 +416,6 @@ impl ReverbProcessor {
 
         let (dry_gain, wet_gain, width) = (self.dry_gain, self.wet_gain, self.width);
 
-        if !self.wet_enabled {
-            // Dry-only (empty / disabled slot): never silent.
-            for i in 0..n {
-                out_l[i] = dry_gain * in_l[i];
-                out_r[i] = dry_gain * in_r[i];
-            }
-            return;
-        }
-
         // Wet path: convolve → EQ → width.
         self.crossfader
             .process(&self.pd_l, &self.pd_r, &mut self.wet_l, &mut self.wet_r);
@@ -424,10 +425,14 @@ impl ReverbProcessor {
         self.high_cut_r.process_block(&mut self.wet_r);
         apply_width(&mut self.wet_l, &mut self.wet_r, width);
 
-        // Independent dry + wet faders.
+        // Independent dry + wet faders, then the bypass blend.  Settled at
+        // `b = 1` the `0·mix` term vanishes: the input comes out bit for bit.
         for i in 0..n {
-            out_l[i] = dry_gain * in_l[i] + wet_gain * self.wet_l[i];
-            out_r[i] = dry_gain * in_r[i] + wet_gain * self.wet_r[i];
+            let bypass = self.bypass.next_value();
+            let mix_l = dry_gain * in_l[i] + wet_gain * self.wet_l[i];
+            let mix_r = dry_gain * in_r[i] + wet_gain * self.wet_r[i];
+            out_l[i] = (1.0 - bypass) * mix_l + bypass * in_l[i];
+            out_r[i] = (1.0 - bypass) * mix_r + bypass * in_r[i];
         }
     }
 
@@ -445,13 +450,10 @@ impl ReverbProcessor {
         self.active_slot = prepared.slot;
         self.num_partitions = prepared.partitions;
 
-        match prepared.conv.take() {
-            Some(conv) => {
-                prepared.conv = self.crossfader.start_fade(conv, self.crossfade_samples);
-                self.wet_enabled = !prepared.dry;
-            }
-            // Dry activation: drop the wet path (instant; empty slots are rare).
-            None => self.wet_enabled = false,
+        // Empty / disabled slots arrive as a silent convolver, so this one
+        // crossfade also handles "IR → dry" and "dry → IR" smoothly.
+        if let Some(conv) = prepared.conv.take() {
+            prepared.conv = self.crossfader.start_fade(conv, self.crossfade_samples);
         }
     }
 }
@@ -699,5 +701,196 @@ mod tests {
         assert!(proc.is_crossfading());
         assert_eq!(proc.active_slot(), 1);
         assert!(proc.consumer.current().expect("payload").conv.is_some());
+    }
+
+    // ── Click-free state changes ─────────────────────────────────────────────
+
+    /// Blocks rendered before the switch under test; the switch lands on the
+    /// sample `SWITCH_BLOCK * BLOCK`.
+    const SWITCH_BLOCK: usize = 10;
+
+    /// 100 Hz sine (amplitude 0.5) phased so the switch sample is a crest,
+    /// where a hard cut between two levels is largest.
+    fn tone(total: usize) -> Vec<f32> {
+        use std::f32::consts::{FRAC_PI_2, TAU};
+        let omega = TAU * 100.0 / SR as f32;
+        let phase = FRAC_PI_2 - omega * (SWITCH_BLOCK * BLOCK) as f32;
+        (0..total)
+            .map(|n| 0.5 * (omega * n as f32 + phase).sin())
+            .collect()
+    }
+
+    /// Largest sample-to-sample jump from `start` on.  The tone alone moves
+    /// at most ≈ 2π·100/48000 ≈ 0.013 per sample (×3 through dry + 2× wet).
+    fn max_step(signal: &[f32], start: usize) -> f32 {
+        signal[start..]
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    /// Render `input` (fed to both channels) block by block, calling
+    /// `before_block` first; returns the left output.
+    fn render(
+        proc: &mut ReverbProcessor,
+        input: &[f32],
+        mut before_block: impl FnMut(usize, &mut ReverbProcessor),
+    ) -> Vec<f32> {
+        let mut output = Vec::with_capacity(input.len());
+        for (index, block) in input.chunks(BLOCK).enumerate() {
+            before_block(index, proc);
+            let (left, _) = run(proc, block, block);
+            output.extend_from_slice(&left);
+        }
+        output
+    }
+
+    /// A decaying multi-partition stereo IR (a tail that outlives a block).
+    fn long_ir() -> PreparedIr {
+        let channel: Vec<f32> = (0..BLOCK * 6)
+            .map(|k| 0.97f32.powi(k as i32) * if k % 3 == 0 { 1.0 } else { -0.4 })
+            .collect();
+        PreparedIr::from_channels(vec![channel.clone(), channel], SR)
+    }
+
+    /// Toggling bypass fades over a few ms instead of jumping, and once the
+    /// fade has settled the output is the input, bit for bit.
+    #[test]
+    fn bypass_toggle_is_click_free_and_exact_once_settled() {
+        let params = flat_params();
+        let (mut c, mut proc) = ReverbController::new(BLOCK, SR, &params);
+        c.load_slot(0, stereo_impulse(2.0, 2.0)).unwrap();
+        c.activate(0);
+
+        let input = tone(BLOCK * 30);
+        let output = render(&mut proc, &input, |index, proc| {
+            if index == SWITCH_BLOCK {
+                proc.apply_params(&ReverbParams {
+                    bypass: true,
+                    ..flat_params()
+                });
+            }
+        });
+
+        let step = max_step(&output, BLOCK);
+        assert!(step < 0.06, "bypass click: max step {step}");
+        let tail = BLOCK * 29..;
+        assert!(
+            output[tail.clone()] == input[tail],
+            "settled bypass not exact"
+        );
+    }
+
+    /// The reverb keeps running while bypassed, so leaving bypass resumes
+    /// exactly where a never-bypassed reverb would be — no burst of the tail
+    /// that was ringing when bypass engaged.
+    #[test]
+    fn leaving_bypass_resumes_without_stale_tail() {
+        let params = flat_params();
+        let build = || {
+            let (mut c, proc) = ReverbController::new(BLOCK, SR, &params);
+            c.load_slot(0, long_ir()).unwrap();
+            c.activate(0);
+            (c, proc)
+        };
+        let input: Vec<f32> = (0..BLOCK * 40)
+            .map(|n| ((n * 7919) % 101) as f32 / 101.0 - 0.5)
+            .collect();
+
+        let (_c1, mut reference) = build();
+        let expected = render(&mut reference, &input, |_, _| {});
+
+        let (_c2, mut toggled) = build();
+        let got = render(&mut toggled, &input, |index, proc| {
+            proc.apply_params(&ReverbParams {
+                bypass: (5..15).contains(&index),
+                ..flat_params()
+            });
+        });
+
+        // Bypass fade (10 ms = 480 samples) has long settled by block 30.
+        let settled = BLOCK * 30..;
+        assert!(
+            got[settled.clone()] == expected[settled],
+            "stale state after bypass"
+        );
+    }
+
+    /// Switching to an empty slot fades the wet path out (dry stays) instead
+    /// of cutting it, and settles on the exact dry signal.
+    #[test]
+    fn switch_to_empty_slot_fades_out_the_wet_path() {
+        let params = ReverbParams {
+            crossfade_ms: 5.0, // 240 samples
+            ..flat_params()
+        };
+        let (mut c, mut proc) = ReverbController::new(BLOCK, SR, &params);
+        c.load_slot(0, stereo_impulse(2.0, 2.0)).unwrap();
+        c.activate(0);
+
+        let input = tone(BLOCK * 80);
+        let output = render(&mut proc, &input, |index, _| {
+            if index == SWITCH_BLOCK {
+                c.activate(1); // empty slot → dry
+            }
+        });
+
+        let step = max_step(&output, BLOCK * 6);
+        assert!(step < 0.06, "empty-slot click: max step {step}");
+
+        // Dry fader at 0 dB and the convolver silent, so out → in.  The wet EQ
+        // (a 20 Hz high-pass, τ ≈ 11 ms) still rings out after its input
+        // stops: the residual must be small and keep decaying — a smooth
+        // ring-out, not a stale or frozen tail.
+        let residual = |block: usize| {
+            let range = BLOCK * block..BLOCK * (block + 1);
+            output[range.clone()]
+                .iter()
+                .zip(&input[range])
+                .fold(0.0f32, |m, (out, inp)| m.max((out - inp).abs()))
+        };
+        let (early, late) = (residual(29), residual(79));
+        assert!(early < 0.05, "wet path still loud after the fade: {early}");
+        assert!(
+            late < early / 10.0,
+            "wet residual not decaying: {early} → {late}"
+        );
+    }
+
+    /// After a stretch on an empty slot, loading an IR again must not replay
+    /// the tail the previous IR was ringing with when the slot emptied.
+    #[test]
+    fn reactivation_after_empty_slot_has_no_stale_tail() {
+        let params = ReverbParams {
+            crossfade_ms: 5.0,
+            ..flat_params()
+        };
+        let (mut c, mut proc) = ReverbController::new(BLOCK, SR, &params);
+        c.load_slot(0, long_ir()).unwrap();
+        c.load_slot(2, stereo_impulse(1.0, 1.0)).unwrap();
+        c.activate(0);
+
+        // Excite the long IR, then empty the slot while it is still ringing.
+        let mut impulse = vec![0.0f32; BLOCK];
+        impulse[0] = 1.0;
+        let silence = vec![0.0f32; BLOCK];
+        run(&mut proc, &impulse, &impulse);
+        c.activate(1);
+        for _ in 0..20 {
+            run(&mut proc, &silence, &silence);
+        }
+
+        // Silence in ever since: a fresh IR has nothing to ring with.  Only
+        // the wet EQ's own decay (≈ −78 dB by now) may remain; the stale
+        // long-IR tail this guards against came back at ≈ −20 dB.
+        c.activate(2);
+        for block in 0..10 {
+            let (left, right) = run(&mut proc, &silence, &silence);
+            let peak = left
+                .iter()
+                .chain(&right)
+                .fold(0.0f32, |m, s| m.max(s.abs()));
+            assert!(peak < 1e-3, "block {block}: stale tail burst, peak {peak}");
+        }
     }
 }

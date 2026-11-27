@@ -41,7 +41,7 @@ samples, are refused and the slot keeps its previous IR.
 | High Cut       | 2–20 kHz     | 20 kHz  | Wet-only low-pass.                        |
 | IR Reverse     | on / off     | off     | Reverses the IR (reverse-reverb effect).  |
 | IR Length      | 1–100 %      | 100 %   | Truncates the tail to trim CPU.           |
-| Bypass         | on / off     | off     | Passes the input untouched.               |
+| Bypass         | on / off     | off     | Passes the input untouched (10 ms fade).  |
 
 Wet flow: `in → Pre-Delay → convolve → Low/High Cut → Stereo Width`, then
 `out = Dry·in + Wet·(wet)`.

@@ -50,7 +50,7 @@ changes are click-free.
 | Mix            | 0–100 %      | 100 %   | 0 % = fully dry, 100 % = fully cab.    |
 | Output Gain    | −24…+24 dB   | 0 dB    | After the mix.                         |
 | IR Normalize   | on / off     | off     | Level-matches IRs (L2-norm).           |
-| Bypass         | on / off     | off     | Passes the input untouched.            |
+| Bypass         | on / off     | off     | Passes the input untouched (10 ms fade). |
 
 Signal flow: `in → Input Gain → Low Cut → cabinet → High Cut → Mix → Output Gain`.
 
