@@ -9,6 +9,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rt_pitch::params::FormantMethod;
 use rt_pitch::{PitchController, PitchParams};
 
 /// Global allocation counter, incremented on every `alloc` / `realloc`.
@@ -39,8 +40,22 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 const SAMPLE_RATE: f32 = 48_000.0;
 const BLOCK: usize = 256;
 
+/// Every user-selectable formant estimator runs on the audio thread, so each
+/// one gets audited (`TrueEnvelope` used to clone a `Vec` per STFT
+/// frame).  One `#[test]` loops over them so the global counter is never
+/// shared with a concurrently running test.
 #[test]
 fn process_does_not_allocate_in_steady_state() {
+    for formant_method in [
+        FormantMethod::Cepstral,
+        FormantMethod::Lpc,
+        FormantMethod::TrueEnvelope,
+    ] {
+        audit_steady_state(formant_method);
+    }
+}
+
+fn audit_steady_state(formant_method: FormantMethod) {
     // Stereo, dual-voice, formant on — the busiest configuration, so every
     // per-channel buffer and the formant estimator are exercised.  All of it
     // is built here, off the measured path.
@@ -50,6 +65,7 @@ fn process_does_not_allocate_in_steady_state() {
         dual_voice: true,
         mix: 0.7,
         formant_preservation: true,
+        formant_method,
         dry_delay_compensation: true,
         ..Default::default()
     };
@@ -81,7 +97,7 @@ fn process_does_not_allocate_in_steady_state() {
     assert_eq!(
         after,
         before,
-        "process() allocated {} time(s) in steady state",
+        "process() allocated {} time(s) in steady state with {formant_method:?}",
         after - before
     );
 }

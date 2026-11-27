@@ -38,7 +38,8 @@ pub enum FormantMethod {
 /// Estimates a smooth spectral envelope from a magnitude spectrum, and applies
 /// formant-preserving correction to a shifted spectrum.
 ///
-/// Built once off the audio thread; `estimate` / `preserve` are allocation-free.
+/// Built once off the audio thread; `estimate` / `preserve` are allocation-free
+/// for every [`FormantMethod`] (all scratch is sized in [`Self::new`]).
 pub struct FormantEstimator {
     method: FormantMethod,
     frame: usize,
@@ -57,6 +58,9 @@ pub struct FormantEstimator {
     /// Log-magnitude working buffers (`bins`).
     log_mag: Vec<f32>,
     envelope_log: Vec<f32>,
+    /// Running log-envelope estimate of [`FormantMethod::TrueEnvelope`]
+    /// (`bins`); re-seeded every frame, kept here so no frame allocates.
+    true_env: Vec<f32>,
     /// Autocorrelation + LPC scratch (`order + 1`).
     autocorr: Vec<f32>,
     lpc: Vec<f32>,
@@ -84,6 +88,7 @@ impl FormantEstimator {
             cepstrum: vec![0.0; frame],
             log_mag: vec![0.0; bins],
             envelope_log: vec![0.0; bins],
+            true_env: vec![0.0; bins],
             autocorr: vec![0.0; order + 1],
             lpc: vec![0.0; order + 1],
             lpc_tmp: vec![0.0; order + 1],
@@ -137,17 +142,18 @@ impl FormantEstimator {
         for (dst, &mag) in self.log_mag.iter_mut().zip(magnitude) {
             *dst = (mag + 1e-9).ln();
         }
-        // Seed the envelope with the raw log-magnitude.
-        let mut current = self.log_mag.clone();
+        // Seed the envelope with the raw log-magnitude (into the pre-allocated
+        // buffer — this runs once per STFT frame on the audio thread).
+        self.true_env.copy_from_slice(&self.log_mag);
         for _ in 0..self.max_iterations {
             // Input to the smoother is the pointwise max of the data and the
             // running estimate (the defining True-Envelope update).
-            for (lm, &cur) in self.log_mag.iter_mut().zip(&current) {
+            for (lm, &cur) in self.log_mag.iter_mut().zip(&self.true_env) {
                 *lm = lm.max(cur);
             }
             self.cepstral_smooth();
             let mut max_delta = 0.0f32;
-            for (cur, &smoothed) in current.iter_mut().zip(&self.envelope_log) {
+            for (cur, &smoothed) in self.true_env.iter_mut().zip(&self.envelope_log) {
                 max_delta = max_delta.max((smoothed - *cur).abs());
                 *cur = smoothed;
             }
@@ -155,7 +161,7 @@ impl FormantEstimator {
                 break;
             }
         }
-        for (dst, &log_env) in envelope.iter_mut().zip(&current) {
+        for (dst, &log_env) in envelope.iter_mut().zip(&self.true_env) {
             *dst = log_env.exp();
         }
     }
@@ -323,6 +329,29 @@ mod tests {
         estimator.estimate(&magnitude, &mut envelope);
         assert!(envelope.iter().all(|&v| v.is_finite() && v >= 0.0));
         assert_smoother(&magnitude, &envelope);
+    }
+
+    /// `TrueEnvelope` keeps its iteration buffer across calls (no
+    /// per-frame allocation), so it must be fully re-seeded every frame — the
+    /// same input gives a bit-identical envelope whatever ran before it.
+    #[test]
+    fn true_envelope_is_stateless_across_frames() {
+        let frame = 1024;
+        let bins = frame / 2 + 1;
+        let first = sawtooth_magnitude(frame);
+        let other: Vec<f32> = (0..bins)
+            .map(|bin| 0.1 + (bin as f32 * 0.07).cos().abs())
+            .collect();
+        let mut estimator = FormantEstimator::new(FormantMethod::TrueEnvelope, frame, 24);
+
+        let mut expected = vec![0.0f32; bins];
+        estimator.estimate(&first, &mut expected);
+        let mut scratch = vec![0.0f32; bins];
+        estimator.estimate(&other, &mut scratch);
+        let mut again = vec![0.0f32; bins];
+        estimator.estimate(&first, &mut again);
+
+        assert_eq!(again, expected, "state leaked from the previous frame");
     }
 
     #[test]
