@@ -268,10 +268,17 @@ fn load_ir_from_wav<R: Read>(
 /// Supported formats:
 /// | WAV format       | hound type | normalisation          |
 /// |------------------|------------|------------------------|
-/// | 16-bit int PCM   | `i16`      | ÷ i16::MAX (≈ 3.1e-5)  |
+/// | 16-bit int PCM   | `i32`      | ÷ 2^15                 |
 /// | 24-bit int PCM   | `i32`      | ÷ 2^23                 |
 /// | 32-bit int PCM   | `i32`      | ÷ 2^31                 |
 /// | 32-bit float PCM | `f32`      | as-is, must be finite  |
+///
+/// Every integer depth divides by `2^(bits−1)`, the magnitude of its most
+/// negative code, so all depths share one scale: the minimum is exactly
+/// `-1.0` and full-scale positive is one LSB below `1.0` (for 32-bit,
+/// `2^31 − 1` rounds to `2^31` in `f32`, so it reads as exactly `1.0`).
+/// Dividing by the positive maximum instead — `i16::MAX` — gave `-1.00003`
+/// for the 16-bit minimum and a scale that differed between depths.
 ///
 /// Integer formats are finite by construction; float samples are checked and
 /// the first `NaN` / `±Inf` aborts the load.
@@ -300,18 +307,11 @@ fn decode_samples<R: Read>(
             })
             .collect(),
 
-        // ── 16-bit int: divide by i16::MAX ───────────────────────────────────
-        (SampleFormat::Int, 16) => {
-            let scale = 1.0 / i16::MAX as f32; // ≈ 3.05e-5
-            reader
-                .samples::<i16>()
-                .map(|s| s.map(|x| x as f32 * scale).map_err(LoadError::Hound))
-                .collect()
-        }
-
-        // ── 24-bit and 32-bit int: hound packs both into i32 ─────────────────
-        // 2^(bits-1) gives the positive half-range for the bit depth.
-        (SampleFormat::Int, bits @ (24 | 32)) => {
+        // ── 16-, 24- and 32-bit int: hound reads all of them as i32 ──────────
+        // 2^(bits-1) is the magnitude of the most negative code, so every
+        // depth lands on [-1.0, 1.0) with the same scale.  It is a power of
+        // two, so the multiply is exact for 16 and 24 bits.
+        (SampleFormat::Int, bits @ (16 | 24 | 32)) => {
             let scale = 1.0 / (1_u64 << (bits - 1)) as f32;
             reader
                 .samples::<i32>()
@@ -397,6 +397,24 @@ mod tests {
             for ch in channels {
                 w.write_sample((ch[i] * i16::MAX as f32) as i16).unwrap();
             }
+        }
+        w.finalize().unwrap();
+        buf.set_position(0);
+        buf
+    }
+
+    /// Build a mono integer WAV of `bits` depth from raw sample codes.
+    fn make_wav_mono_int(bits: u16, codes: &[i32]) -> Cursor<Vec<u8>> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: bits,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut buf = Cursor::new(Vec::new());
+        let mut w = hound::WavWriter::new(&mut buf, spec).unwrap();
+        for &code in codes {
+            w.write_sample(code).unwrap();
         }
         w.finalize().unwrap();
         buf.set_position(0);
@@ -506,6 +524,48 @@ mod tests {
                 (got - expected).abs() < 1.0 / i16::MAX as f32 + 1e-6,
                 "16-bit round-trip: got {got}, expected {expected}"
             );
+        }
+    }
+
+    /// Decode raw integer codes at the file's own rate (no resampling).
+    fn decode_codes(bits: u16, codes: &[i32]) -> Vec<f32> {
+        let ir = load_ir(make_wav_mono_int(bits, codes), 48_000, TEST_MAX_DURATION).unwrap();
+        ir.channels.into_iter().next().unwrap()
+    }
+
+    /// The most negative code of every integer depth reads as exactly
+    /// `-1.0`.  The 16-bit path used to divide by `i16::MAX`, giving
+    /// `-1.00003`.
+    #[test]
+    fn int_minimum_decodes_to_exactly_minus_one() {
+        for bits in [16u16, 24, 32] {
+            let minimum = -(1i64 << (bits - 1)) as i32;
+            assert_eq!(decode_codes(bits, &[minimum])[0], -1.0, "{bits}-bit");
+        }
+    }
+
+    /// Full-scale positive is one LSB below `1.0` (exact in `f32` for 16 and
+    /// 24 bits; 32-bit rounds to `1.0`) — never above it.
+    #[test]
+    fn int_maximum_decodes_one_lsb_below_one() {
+        for bits in [16u16, 24] {
+            let maximum = ((1i64 << (bits - 1)) - 1) as i32;
+            let lsb = 1.0 / (1u64 << (bits - 1)) as f32;
+            assert_eq!(decode_codes(bits, &[maximum])[0], 1.0 - lsb, "{bits}-bit");
+        }
+        let decoded = decode_codes(32, &[i32::MAX])[0];
+        assert!(decoded <= 1.0, "32-bit maximum decoded to {decoded}");
+    }
+
+    /// All depths share one scale: the same fraction of full scale decodes to
+    /// the same value, exactly.
+    #[test]
+    fn int_depths_share_one_scale() {
+        for bits in [16u16, 24, 32] {
+            let half = 1i32 << (bits - 2);
+            let quarter_negative = -(1i32 << (bits - 3));
+            let decoded = decode_codes(bits, &[half, quarter_negative, 0]);
+            assert_eq!(decoded, vec![0.5, -0.25, 0.0], "{bits}-bit");
         }
     }
 
