@@ -12,6 +12,8 @@
 //!   is visible without the FFT cost dominating the measurement.
 //! * `direct_head` — `DirectConvolver::process`, the zero-latency head of
 //!   `HybridConvolver`: one `head_len`-tap dot product per output sample.
+//! * `reverb_period` — multi-second reverb IRs, uniform vs non-uniform
+//!   partitioning, over one full level-1 period of blocks.
 //!
 //! Run with `cargo bench`.  The IR / block sizes below mirror a typical guitar
 //! cabinet IR (a few thousand taps) processed at common audio block sizes.
@@ -22,7 +24,8 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use rustfft::num_complex::Complex;
 
 use rt_fft_convolver::{
-    DirectConvolver, FreqDomainDelayLine, SplitSpectrum, UniformPartitionEngine,
+    DirectConvolver, FreqDomainDelayLine, LEVEL_RATIO, NonUniformPartitionEngine, SplitSpectrum,
+    UniformPartitionEngine,
 };
 
 /// Deterministic pseudo-random-ish IR tail of `len` taps (a decaying,
@@ -135,10 +138,50 @@ fn bench_direct_head(c: &mut Criterion) {
     group.finish();
 }
 
+/// Long reverb IR, uniform vs two-level non-uniform partitioning.  Each
+/// iteration renders one full level-1 period (`LEVEL_RATIO` blocks), so the
+/// non-uniform engine's large-block work is included exactly once.
+fn bench_reverb_partitioning(c: &mut Criterion) {
+    const BLOCK_SIZE: usize = 512;
+    const SAMPLE_RATE: usize = 48_000;
+
+    let mut group = c.benchmark_group("reverb_period");
+    for seconds in [2usize, 6] {
+        let ir = make_ir(seconds * SAMPLE_RATE);
+        let input = make_block(BLOCK_SIZE);
+        let mut output = vec![0.0f32; BLOCK_SIZE];
+        group.throughput(Throughput::Elements((BLOCK_SIZE * LEVEL_RATIO) as u64));
+
+        let mut uniform = UniformPartitionEngine::new(&ir, BLOCK_SIZE);
+        group.bench_with_input(BenchmarkId::new("uniform", seconds), &seconds, |b, _| {
+            b.iter(|| {
+                for _ in 0..LEVEL_RATIO {
+                    uniform.process(black_box(&input), black_box(&mut output));
+                }
+            });
+        });
+
+        let mut non_uniform = NonUniformPartitionEngine::new(&ir, BLOCK_SIZE);
+        group.bench_with_input(
+            BenchmarkId::new("non_uniform", seconds),
+            &seconds,
+            |b, _| {
+                b.iter(|| {
+                    for _ in 0..LEVEL_RATIO {
+                        non_uniform.process(black_box(&input), black_box(&mut output));
+                    }
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_partition_process,
     bench_fdl_accumulate,
-    bench_direct_head
+    bench_direct_head,
+    bench_reverb_partitioning
 );
 criterion_main!(benches);

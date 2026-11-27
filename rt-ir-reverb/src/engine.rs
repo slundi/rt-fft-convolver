@@ -30,7 +30,9 @@
 use std::fs::File;
 use std::path::Path;
 
-use rt_fft_convolver::{LoadError, StereoConvolver, TrueStereoConvolver};
+use rt_fft_convolver::{
+    LoadError, NonUniformPartitionEngine, StereoConvolver, TrueStereoConvolver,
+};
 use rt_ir_plugin_core::{
     BUTTERWORTH_Q, BYPASS_FADE_MS, Biquad, IrConsumer, IrPublisher, IrSlotBank, LinearRamp,
     MidiRouter, PreparedIr, SlotError, SlotEvent, ir_handoff, ms_to_samples,
@@ -49,7 +51,7 @@ pub struct PreparedReverb {
     conv: Option<ReverbConvolver>,
     /// Source slot index (for read-only reporting).
     slot: usize,
-    /// Tail partition count (for the CPU meter).
+    /// Average per-block cost in small-partition units (for the CPU meter).
     partitions: usize,
 }
 
@@ -203,8 +205,9 @@ impl ReverbController {
 
         let ir = self.bank.get(slot).expect("checked usable");
         let (conv, tail_len) = self.build_convolver(ir);
-        // Uniform partitioning splits the tail into `ceil(len / block)` blocks.
-        let partitions = tail_len.div_ceil(self.block_size);
+        // The stereo convolvers partition non-uniformly: report their average
+        // cost, in small-partition units, rather than `ceil(len / block)`.
+        let partitions = NonUniformPartitionEngine::cost_in_partitions(tail_len, self.block_size);
         PreparedReverb {
             conv: Some(conv),
             slot,
@@ -892,5 +895,22 @@ mod tests {
                 .fold(0.0f32, |m, s| m.max(s.abs()));
             assert!(peak < 1e-3, "block {block}: stale tail burst, peak {peak}");
         }
+    }
+
+    /// The CPU meter reflects the non-uniform engine's real cost: a 40-block
+    /// IR is 16 small + 2 large partitions, not 40.
+    #[test]
+    fn cpu_estimate_uses_non_uniform_cost() {
+        let params = flat_params();
+        let (mut c, mut proc) = ReverbController::new(BLOCK, SR, &params);
+        let channel: Vec<f32> = (0..BLOCK * 40).map(|k| 1.0 / (k + 1) as f32).collect();
+        c.load_slot(
+            0,
+            PreparedIr::from_channels(vec![channel.clone(), channel], SR),
+        )
+        .unwrap();
+        c.activate(0);
+        run(&mut proc, &[0.0; BLOCK], &[0.0; BLOCK]);
+        assert_eq!(proc.cpu_estimate(), (16 + 2) * BLOCK);
     }
 }

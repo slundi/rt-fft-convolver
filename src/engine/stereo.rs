@@ -4,7 +4,7 @@
 //!
 //! ## [`StereoConvolver`] — independent L/R channels
 //!
-//! Each channel owns a separate [`UniformPartitionEngine`] and IR.  Left and
+//! Each channel owns a separate [`NonUniformPartitionEngine`] and IR.  Left and
 //! right never influence each other.  Use this when a stereo IR is stored as
 //! two mono files, or when you want the same mono IR applied identically to
 //! both channels.
@@ -37,20 +37,22 @@
 //!
 //! # Relation to the overlap-save engine
 //!
-//! Both types delegate per-channel processing to [`UniformPartitionEngine`].
-//! That engine's `process()` *adds* to its output slice — so stereo engines
-//! zero the output buffers before dispatching to each path, letting multiple
-//! paths accumulate freely.
+//! Both types delegate per-channel processing to [`NonUniformPartitionEngine`]
+//! — small partitions for the IR head, large ones for the tail — because
+//! these are the long-IR (reverb) convolvers, where uniform partitioning
+//! spends almost all its MACs on the late tail.  That engine's `process()`
+//! *adds* to its output slice — so stereo engines zero the output buffers
+//! before dispatching to each path, letting multiple paths accumulate freely.
 //!
-//! [`UniformPartitionEngine`]: crate::engine::partition::UniformPartitionEngine
+//! [`NonUniformPartitionEngine`]: crate::engine::nonuniform::NonUniformPartitionEngine
 
-use crate::engine::partition::UniformPartitionEngine;
+use crate::engine::nonuniform::NonUniformPartitionEngine;
 
 // ─── StereoConvolver ─────────────────────────────────────────────────────────
 
 /// Independent left/right channel convolver.
 ///
-/// Each channel runs its own [`UniformPartitionEngine`] with a separate IR
+/// Each channel runs its own [`NonUniformPartitionEngine`] with a separate IR
 /// and independent FDL state.  The two channels never cross-contaminate.
 ///
 /// # Construction
@@ -67,10 +69,10 @@ use crate::engine::partition::UniformPartitionEngine;
 /// **real-time safe**.
 ///
 /// [`load_ir`]: StereoConvolver::load_ir
-/// [`UniformPartitionEngine`]: crate::engine::partition::UniformPartitionEngine
+/// [`NonUniformPartitionEngine`]: crate::engine::nonuniform::NonUniformPartitionEngine
 pub struct StereoConvolver {
-    left: UniformPartitionEngine,
-    right: UniformPartitionEngine,
+    left: NonUniformPartitionEngine,
+    right: NonUniformPartitionEngine,
 }
 
 impl StereoConvolver {
@@ -81,8 +83,8 @@ impl StereoConvolver {
     /// **Allocates** — call from a non-real-time thread.
     pub fn new(ir_left: &[f32], ir_right: &[f32], block_size: usize) -> Self {
         Self {
-            left: UniformPartitionEngine::new(ir_left, block_size),
-            right: UniformPartitionEngine::new(ir_right, block_size),
+            left: NonUniformPartitionEngine::new(ir_left, block_size),
+            right: NonUniformPartitionEngine::new(ir_right, block_size),
         }
     }
 
@@ -148,7 +150,7 @@ impl StereoConvolver {
 
 /// Four-channel (true-stereo) convolver.
 ///
-/// Runs four independent [`UniformPartitionEngine`] paths and sums them
+/// Runs four independent [`NonUniformPartitionEngine`] paths and sums them
 /// according to the routing matrix:
 ///
 /// ```text
@@ -171,16 +173,16 @@ impl StereoConvolver {
 /// **real-time safe**.
 ///
 /// [`load_ir`]: TrueStereoConvolver::load_ir
-/// [`UniformPartitionEngine`]: crate::engine::partition::UniformPartitionEngine
+/// [`NonUniformPartitionEngine`]: crate::engine::nonuniform::NonUniformPartitionEngine
 pub struct TrueStereoConvolver {
     /// Left input → left output.
-    ll: UniformPartitionEngine,
+    ll: NonUniformPartitionEngine,
     /// Left input → right output.
-    lr: UniformPartitionEngine,
+    lr: NonUniformPartitionEngine,
     /// Right input → left output.
-    rl: UniformPartitionEngine,
+    rl: NonUniformPartitionEngine,
     /// Right input → right output.
-    rr: UniformPartitionEngine,
+    rr: NonUniformPartitionEngine,
 }
 
 impl TrueStereoConvolver {
@@ -200,10 +202,10 @@ impl TrueStereoConvolver {
         block_size: usize,
     ) -> Self {
         Self {
-            ll: UniformPartitionEngine::new(ir_ll, block_size),
-            lr: UniformPartitionEngine::new(ir_lr, block_size),
-            rl: UniformPartitionEngine::new(ir_rl, block_size),
-            rr: UniformPartitionEngine::new(ir_rr, block_size),
+            ll: NonUniformPartitionEngine::new(ir_ll, block_size),
+            lr: NonUniformPartitionEngine::new(ir_lr, block_size),
+            rl: NonUniformPartitionEngine::new(ir_rl, block_size),
+            rr: NonUniformPartitionEngine::new(ir_rr, block_size),
         }
     }
 
@@ -253,7 +255,7 @@ impl TrueStereoConvolver {
 
         out_l.fill(0.0);
         out_r.fill(0.0);
-        // Each engine *adds* to the output — see UniformPartitionEngine::process.
+        // Each engine *adds* to the output — see NonUniformPartitionEngine::process.
         self.ll.process(in_l, out_l); // L→L
         self.lr.process(in_l, out_r); // L→R
         self.rl.process(in_r, out_l); // R→L  (accumulates onto out_l)

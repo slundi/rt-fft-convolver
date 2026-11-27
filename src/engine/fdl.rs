@@ -368,6 +368,52 @@ impl FreqDomainDelayLine {
         }
     }
 
+    /// Multiply-accumulate a **range** of delay slots against IR partitions
+    /// shifted by `ir_offset`, **adding** into `acc`:
+    ///
+    /// ```text
+    /// acc += Σ_{k ∈ delays}  slot[k]  ⊙  ir_spectra[k + ir_offset]
+    /// ```
+    ///
+    /// With `ir_offset = 1` this computes, **before** the next [`push`], the
+    /// terms of the next block's full [`accumulate`] that only involve
+    /// spectra already stored — so a large-partition engine can spread that
+    /// work over the blocks it waits through, leaving only `slot[0] ⊙ ir[0]`
+    /// for the block where the new spectrum arrives.
+    ///
+    /// Indices with `k ≥ num_partitions` or `k + ir_offset ≥ ir_spectra.len()`
+    /// are skipped.  `acc` is **not** zeroed.
+    ///
+    /// **Real-time safe** — no allocation.
+    ///
+    /// [`push`]: Self::push
+    /// [`accumulate`]: Self::accumulate
+    pub fn accumulate_delayed(
+        &self,
+        ir_spectra: &[SplitSpectrum],
+        ir_offset: usize,
+        delays: std::ops::Range<usize>,
+        acc: &mut SplitSpectrum,
+    ) {
+        debug_assert_eq!(
+            acc.len(),
+            self.spectrum_size,
+            "accumulate_delayed: acc.len() must equal spectrum_size"
+        );
+
+        let p = self.slots.len();
+        let end = delays
+            .end
+            .min(p)
+            .min(ir_spectra.len().saturating_sub(ir_offset));
+        let (acc_re, acc_im) = (&mut acc.re, &mut acc.im);
+        for k in delays.start..end {
+            let slot = &self.slots[(self.write_pos + p - 1 - k) % p];
+            let ir = &ir_spectra[k + ir_offset];
+            complex_mac_split(acc_re, acc_im, &slot.re, &slot.im, &ir.re, &ir.im);
+        }
+    }
+
     /// Zero every slot and reset the write pointer.
     ///
     /// **Real-time safe** — no allocation.
@@ -692,5 +738,64 @@ mod tests {
                 "reset FDL diverged from fresh at bin {i}"
             );
         }
+    }
+
+    /// The delayed terms precomputed *before* a push (in any split of the
+    /// range), plus `slot[0] ⊙ ir[0]` after it, equal the full `accumulate`
+    /// after the push — the identity the non-uniform engine relies on.
+    #[test]
+    fn delayed_terms_plus_newest_equal_full_accumulate() {
+        let (p, spectrum_size) = (5, 9);
+        let spectrum = |seed: usize| -> Vec<Complex<f32>> {
+            (0..spectrum_size)
+                .map(|bin| {
+                    let value = ((bin * 31 + seed * 17) % 13) as f32 / 13.0 - 0.5;
+                    Complex::new(value, 0.3 - value * 0.7)
+                })
+                .collect()
+        };
+        let ir: Vec<SplitSpectrum> = (0..p)
+            .map(|k| SplitSpectrum::from_complex(&spectrum(100 + k)))
+            .collect();
+
+        let mut fdl = FreqDomainDelayLine::new(p, spectrum_size);
+        for seed in 0..7 {
+            push_complex(&mut fdl, &spectrum(seed));
+        }
+
+        // Precompute the delayed terms in uneven pieces, then push.
+        let mut split = SplitSpectrum::zeros(spectrum_size);
+        for range in [0..1, 1..1, 1..3, 3..p - 1] {
+            fdl.accumulate_delayed(&ir, 1, range, &mut split);
+        }
+        push_complex(&mut fdl, &spectrum(7));
+        fdl.accumulate_delayed(&ir, 0, 0..1, &mut split);
+
+        let mut full = SplitSpectrum::zeros(spectrum_size);
+        fdl.accumulate(&ir, &mut full);
+        for bin in 0..spectrum_size {
+            assert!(
+                (split.re[bin] - full.re[bin]).abs() < EPSILON
+                    && (split.im[bin] - full.im[bin]).abs() < EPSILON,
+                "bin {bin}: split ({}, {}) vs full ({}, {})",
+                split.re[bin],
+                split.im[bin],
+                full.re[bin],
+                full.im[bin]
+            );
+        }
+    }
+
+    /// Out-of-range delays and IR indices are skipped, not a panic.
+    #[test]
+    fn accumulate_delayed_clamps_ranges() {
+        let mut fdl = FreqDomainDelayLine::new(2, 1);
+        push_complex(&mut fdl, &[Complex::new(1.0, 0.0)]);
+        let ir = vec![SplitSpectrum::from_complex(&[Complex::new(2.0, 0.0)]); 2];
+        let mut acc = SplitSpectrum::zeros(1);
+        fdl.accumulate_delayed(&ir, 1, 0..10, &mut acc); // only k = 0 valid
+        assert!((acc.re[0] - 2.0).abs() < EPSILON);
+        fdl.accumulate_delayed(&ir, 5, 0..10, &mut acc); // nothing valid
+        assert!((acc.re[0] - 2.0).abs() < EPSILON);
     }
 }

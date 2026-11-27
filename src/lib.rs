@@ -13,6 +13,7 @@ pub use dsp::direct::DirectConvolver;
 /// Partitioned-convolution engines.
 pub use engine::fdl::{FreqDomainDelayLine, SplitSpectrum};
 pub use engine::mixer::{MAX_IR_GAIN_DB, Mixer};
+pub use engine::nonuniform::{LEVEL_RATIO, NonUniformPartitionEngine};
 pub use engine::partition::UniformPartitionEngine;
 pub use engine::stereo::{StereoConvolver, TrueStereoConvolver};
 
