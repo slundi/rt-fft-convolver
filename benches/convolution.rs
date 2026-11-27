@@ -25,7 +25,7 @@ use rustfft::num_complex::Complex;
 
 use rt_fft_convolver::{
     DirectConvolver, FftHandler, FreqDomainDelayLine, LEVEL_RATIO, NonUniformPartitionEngine,
-    SplitSpectrum, TrueStereoConvolver, UniformPartitionEngine,
+    SplitSpectrum, StereoConvolver, TrueStereoConvolver, UniformPartitionEngine,
 };
 
 /// Deterministic pseudo-random-ish IR tail of `len` taps (a decaying,
@@ -190,6 +190,13 @@ fn bench_construction(c: &mut Criterion) {
     });
     group.bench_function("fft_handler_16384", |b| {
         b.iter(|| FftHandler::new(black_box(16_384)));
+    });
+    // A mono IR on a stereo reverb: built once and shared, vs. built twice.
+    group.bench_function("stereo_mono_ir_shared_2s", |b| {
+        b.iter(|| StereoConvolver::new_mono_ir(&ir, black_box(BLOCK_SIZE)));
+    });
+    group.bench_function("stereo_mono_ir_separate_2s", |b| {
+        b.iter(|| StereoConvolver::new(&ir, &ir, black_box(BLOCK_SIZE)));
     });
     group.finish();
 }

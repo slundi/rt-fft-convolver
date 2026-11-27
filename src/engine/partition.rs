@@ -48,6 +48,8 @@
 //!
 //! [`DirectConvolver`]: crate::dsp::direct::DirectConvolver
 
+use std::sync::Arc;
+
 use rustfft::num_complex::Complex;
 
 use crate::dsp::FftHandler;
@@ -76,7 +78,10 @@ pub struct UniformPartitionEngine {
     /// is the spectrum of IR samples `k*N .. (k+1)*N` (zero-padded to 2N in
     /// the time domain before the transform), pre-scaled by `1/(2N)` — the
     /// inverse FFT's normalisation, folded in once.
-    ir_spectra: Vec<SplitSpectrum>,
+    ///
+    /// Immutable after construction, so engines running the same IR (e.g.
+    /// both channels of a mono IR) share one copy — see [`Self::share_ir`].
+    ir_spectra: Arc<[SplitSpectrum]>,
 
     /// Frequency-domain delay line: circular buffer of the P most recent
     /// input spectra.  Updated once per block via [`FreqDomainDelayLine::push`].
@@ -149,7 +154,7 @@ impl UniformPartitionEngine {
         // Each partition is zero-padded from block_size to fft_size before
         // the FFT so that the circular convolution matches linear convolution
         // in the valid (second-half) output region.
-        let ir_spectra: Vec<SplitSpectrum> = (0..num_partitions)
+        let ir_spectra: Arc<[SplitSpectrum]> = (0..num_partitions)
             .map(|k| {
                 let start = k * block_size;
                 let end = (start + block_size).min(ir_tail.len());
@@ -167,9 +172,36 @@ impl UniformPartitionEngine {
             })
             .collect();
 
-        // FDL needs at least one slot; it is never accessed when num_partitions
-        // == 0 because process() returns early in that case.
-        let fdl = FreqDomainDelayLine::new(num_partitions.max(1), spectrum_size);
+        Self::with_spectra(ir_spectra, block_size, fft)
+    }
+
+    /// A new engine running the **same IR** as `self`, with fresh (zeroed)
+    /// state of its own.
+    ///
+    /// The IR spectra — the bulk of the memory, and all of the construction
+    /// cost — are shared, not recomputed: only the delay line and the
+    /// working buffers are allocated.  Use it when several channels run one
+    /// IR, e.g. a mono IR on a stereo output.
+    ///
+    /// **Allocates** (state only) — call from a non-real-time thread.
+    pub fn share_ir(&self) -> Self {
+        let fft = FftHandler::new(2 * self.block_size);
+        Self::with_spectra(Arc::clone(&self.ir_spectra), self.block_size, fft)
+    }
+
+    /// Whether `self` and `other` run one shared copy of the IR spectra.
+    #[inline]
+    pub fn shares_ir_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.ir_spectra, &other.ir_spectra)
+    }
+
+    /// Build the per-engine state around ready-made IR spectra.
+    fn with_spectra(ir_spectra: Arc<[SplitSpectrum]>, block_size: usize, fft: FftHandler) -> Self {
+        let fft_size = 2 * block_size;
+        let spectrum_size = block_size + 1;
+        // FDL needs at least one slot; it is never accessed when there are no
+        // partitions because process() returns early in that case.
+        let fdl = FreqDomainDelayLine::new(ir_spectra.len().max(1), spectrum_size);
 
         Self {
             block_size,
@@ -632,5 +664,55 @@ mod tests {
             out.iter().all(|y| y.is_finite()),
             "non-finite output: {out:?}"
         );
+    }
+
+    // ── Shared IR spectra ─────────────────────────────────────────────────────
+
+    /// A twin made with `share_ir` shares the spectra, starts silent, and
+    /// renders exactly like an independently built engine — while its state
+    /// stays independent of the original's.
+    #[test]
+    fn share_ir_twin_matches_fresh_engine_with_own_state() {
+        let block_size = 16;
+        let ir: Vec<f32> = (0..block_size * 5)
+            .map(|k| 0.9f32.powi(k as i32) * if k % 2 == 0 { 1.0 } else { -0.5 })
+            .collect();
+        let input: Vec<f32> = (0..block_size * 8)
+            .map(|n| (n as f32 * 0.37).sin())
+            .collect();
+
+        let mut original = UniformPartitionEngine::new(&ir, block_size);
+        // Dirty the original's state before making the twin.
+        let mut scratch = vec![0.0f32; block_size];
+        original.process(&[1.0; 16], &mut scratch);
+
+        let mut twin = original.share_ir();
+        assert!(twin.shares_ir_with(&original));
+
+        let blocks: Vec<&[f32]> = input.chunks(block_size).collect();
+        let expected = run_blocks(&ir, block_size, &blocks);
+        let mut got = Vec::new();
+        for block in &blocks {
+            // Interleave the original on other input: must not leak into the twin.
+            original.process(&[0.25; 16], &mut scratch);
+            let mut out = vec![0.0f32; block_size];
+            twin.process(block, &mut out);
+            got.extend_from_slice(&out);
+        }
+        assert_eq!(got, expected);
+    }
+
+    /// Reloading one engine detaches it; the other keeps the old IR.
+    #[test]
+    fn load_ir_detaches_from_shared_spectra() {
+        let block_size = 4;
+        let mut original = UniformPartitionEngine::new(&[1.0f32, 0.0, 0.0, 0.0], block_size);
+        let mut twin = original.share_ir();
+        original.load_ir(&[3.0f32, 0.0, 0.0, 0.0]);
+        assert!(!twin.shares_ir_with(&original));
+
+        let mut out = vec![0.0f32; block_size];
+        twin.process(&[1.0; 4], &mut out);
+        assert!(out.iter().all(|&y| (y - 1.0).abs() < EPSILON), "{out:?}");
     }
 }

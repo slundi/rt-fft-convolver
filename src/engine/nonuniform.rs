@@ -56,6 +56,8 @@
 //!
 //! [`UniformPartitionEngine`]: crate::engine::partition::UniformPartitionEngine
 
+use std::sync::Arc;
+
 use rustfft::num_complex::Complex;
 
 use crate::dsp::FftHandler;
@@ -95,8 +97,9 @@ struct LargeLevel {
     /// Large block size `B`.
     big: usize,
     /// `2B`-point spectra of `ir[B..]` in partitions of `B`, pre-scaled by
-    /// `1/(2B)` (the inverse FFT's normalisation, folded in once).
-    ir_spectra: Vec<SplitSpectrum>,
+    /// `1/(2B)` (the inverse FFT's normalisation, folded in once).  Shared
+    /// between engines running the same IR.
+    ir_spectra: Arc<[SplitSpectrum]>,
     /// The most recent large-block input spectra.
     fdl: FreqDomainDelayLine,
     /// Overlap-save window: previous large block | block being collected.
@@ -132,6 +135,32 @@ impl NonUniformPartitionEngine {
             head: UniformPartitionEngine::new(head_ir, block_size),
             tail: (!tail_ir.is_empty()).then(|| LargeLevel::new(tail_ir, big)),
         }
+    }
+
+    /// A new engine running the **same IR** as `self`, with fresh (zeroed)
+    /// state of its own.
+    ///
+    /// Both levels' IR spectra are shared, not recomputed: only delay lines
+    /// and working buffers are allocated.  Use it when several channels run
+    /// one IR, e.g. a mono IR on a stereo output.
+    ///
+    /// **Allocates** (state only) — call from a non-real-time thread.
+    pub fn share_ir(&self) -> Self {
+        Self {
+            block_size: self.block_size,
+            head: self.head.share_ir(),
+            tail: self.tail.as_ref().map(LargeLevel::share_ir),
+        }
+    }
+
+    /// Whether `self` and `other` run one shared copy of the IR spectra.
+    pub fn shares_ir_with(&self, other: &Self) -> bool {
+        let tails_shared = match (&self.tail, &other.tail) {
+            (Some(mine), Some(theirs)) => Arc::ptr_eq(&mine.ir_spectra, &theirs.ir_spectra),
+            (None, None) => true,
+            _ => false,
+        };
+        self.head.shares_ir_with(&other.head) && tails_shared
     }
 
     /// Audio block size this engine was created with.
@@ -206,7 +235,7 @@ impl LargeLevel {
         let mut fft = FftHandler::new(fft_size);
         let norm = (fft_size as f32).recip();
 
-        let ir_spectra: Vec<SplitSpectrum> = ir
+        let ir_spectra: Arc<[SplitSpectrum]> = ir
             .chunks(big)
             .map(|chunk| {
                 let mut padded = vec![0.0f32; fft_size];
@@ -220,6 +249,19 @@ impl LargeLevel {
             })
             .collect();
 
+        Self::with_spectra(ir_spectra, big, fft)
+    }
+
+    /// Same IR (shared spectra), fresh state.  **Allocates** — off-RT only.
+    fn share_ir(&self) -> Self {
+        let fft = FftHandler::new(2 * self.big);
+        Self::with_spectra(Arc::clone(&self.ir_spectra), self.big, fft)
+    }
+
+    /// Build the per-engine state around ready-made IR spectra.
+    fn with_spectra(ir_spectra: Arc<[SplitSpectrum]>, big: usize, fft: FftHandler) -> Self {
+        let fft_size = 2 * big;
+        let spectrum_size = big + 1;
         Self {
             big,
             fdl: FreqDomainDelayLine::new(ir_spectra.len(), spectrum_size),
@@ -495,5 +537,39 @@ mod tests {
             engine.process(&[1e30; 8], &mut out);
             assert!(out.iter().all(|y| y.is_finite()), "{out:?}");
         }
+    }
+
+    /// A `share_ir` twin shares both levels' spectra, starts silent, and
+    /// renders exactly like a freshly built engine — even mid-period on the
+    /// original, whose level-1 state must not leak into the twin.
+    #[test]
+    fn share_ir_twin_matches_fresh_engine() {
+        let block_size = 16;
+        let ir = reverb_ir(LEVEL_RATIO * block_size * 4 + 9);
+        let input = noise(block_size * LEVEL_RATIO * 5);
+
+        let mut original = NonUniformPartitionEngine::new(&ir, block_size);
+        let mut scratch = vec![0.0f32; block_size];
+        for block in noise(block_size * 7).chunks(block_size) {
+            original.process(block, &mut scratch); // mid level-1 period
+        }
+        let twin = original.share_ir();
+        assert!(twin.shares_ir_with(&original));
+        assert!(!twin.shares_ir_with(&NonUniformPartitionEngine::new(&ir, block_size)));
+
+        let mut twin = twin;
+        let mut got = vec![0.0f32; input.len()];
+        for (block, out) in input.chunks(block_size).zip(got.chunks_mut(block_size)) {
+            original.process(block, &mut scratch);
+            twin.process(block, out);
+        }
+        assert_eq!(got, run_nonuniform(&ir, block_size, &input));
+    }
+
+    /// Short IRs (no level 1) share too.
+    #[test]
+    fn share_ir_without_level_one() {
+        let engine = NonUniformPartitionEngine::new(&reverb_ir(40), 16);
+        assert!(engine.share_ir().shares_ir_with(&engine));
     }
 }

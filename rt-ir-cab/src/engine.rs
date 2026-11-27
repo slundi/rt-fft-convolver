@@ -217,16 +217,26 @@ impl CabController {
                 .get(slot)
                 .is_some_and(|ir| !ir.is_empty() && ir.num_channels() > 0);
 
-        let mut channels = Vec::with_capacity(self.num_channels);
+        let mut channels: Vec<Option<HybridConvolver>> = Vec::with_capacity(self.num_channels);
         if usable {
             let ir = self.bank.get(slot).expect("checked usable");
+            let ir_channels = ir.num_channels();
             for c in 0..self.num_channels {
                 // Mono IR → same response on every output; multi-channel IR →
-                // map output channel c onto IR channel c (wrapping).
-                let src = ir
-                    .channel(c % ir.num_channels())
-                    .expect("channel index wrapped in range");
-                channels.push(Some(self.build_convolver(src)));
+                // map output channel c onto IR channel c (wrapping).  A
+                // wrapped channel reuses the convolver already built for that
+                // IR channel: shared coefficients and spectra (no second set
+                // of IR FFTs), its own state.
+                let conv = match channels.get(c % ir_channels) {
+                    Some(Some(built)) if c >= ir_channels => built.share_ir(),
+                    _ => {
+                        let src = ir
+                            .channel(c % ir_channels)
+                            .expect("channel index wrapped in range");
+                        self.build_convolver(src)
+                    }
+                };
+                channels.push(Some(conv));
             }
             PreparedCab {
                 channels,
@@ -899,5 +909,58 @@ mod tests {
         // Settled: pure dry passthrough at unity gains.
         let tail = BLOCK * 29..;
         assert!(output[tail.clone()] == input[tail], "empty slot not dry");
+    }
+
+    // ── Shared IR data ───────────────────────────────────────────────────────
+
+    /// The two convolvers of an activation, unwrapped.
+    fn built_pair(controller: &CabController, slot: usize) -> (HybridConvolver, HybridConvolver) {
+        let mut channels = controller.build(slot).channels.into_iter().flatten();
+        (channels.next().unwrap(), channels.next().unwrap())
+    }
+
+    /// A mono IR on the stereo output is transformed once: both channels
+    /// share its coefficients and spectra.  A stereo IR keeps two sets.
+    #[test]
+    fn mono_ir_channels_share_one_ir() {
+        let (mut controller, _proc) = CabController::new(BLOCK, SR, 2, &flat_params());
+        let long: Vec<f32> = (0..BLOCK * 8).map(|k| 1.0 / (k + 1) as f32).collect();
+        controller
+            .load_slot(0, PreparedIr::from_channels(vec![long.clone()], SR))
+            .unwrap();
+        controller
+            .load_slot(1, PreparedIr::from_channels(vec![long.clone(), long], SR))
+            .unwrap();
+
+        let (left, right) = built_pair(&controller, 0);
+        assert!(left.shares_ir_with(&right), "mono IR built twice");
+        let (left, right) = built_pair(&controller, 1);
+        assert!(!left.shares_ir_with(&right), "stereo IR channels merged");
+    }
+
+    /// Sharing changes nothing audible: with normalisation on, a mono IR
+    /// gives identical left and right outputs, as before.
+    #[test]
+    fn shared_mono_ir_renders_identically_on_both_channels() {
+        let params = CabParams {
+            ir_normalize: true,
+            ..flat_params()
+        };
+        let (mut controller, mut proc) = CabController::new(BLOCK, SR, 2, &params);
+        let ir: Vec<f32> = (0..BLOCK * 3).map(|k| 0.9f32.powi(k as i32)).collect();
+        controller
+            .load_slot(0, PreparedIr::from_channels(vec![ir], SR))
+            .unwrap();
+        controller.activate(0);
+
+        let input: Vec<f32> = (0..BLOCK).map(|n| (n as f32 * 0.2).sin()).collect();
+        for _ in 0..6 {
+            let mut out_l = vec![0.0f32; BLOCK];
+            let mut out_r = vec![0.0f32; BLOCK];
+            let ins: [&[f32]; 1] = [&input];
+            let mut outs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+            proc.process(&ins, &mut outs);
+            assert_eq!(out_l, out_r);
+        }
     }
 }

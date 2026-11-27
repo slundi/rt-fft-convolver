@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use wide::f32x8;
 
 use crate::utils::denormals::flush_non_finite;
@@ -52,8 +54,9 @@ pub struct DirectConvolver {
     /// IR head coefficients h[0..head_len].
     /// h[0] is multiplied by the *current* (newest) input sample, achieving
     /// zero latency.  h[1] is multiplied by the sample one step in the past,
-    /// and so on.
-    ir_head: Vec<f32>,
+    /// and so on.  Immutable once loaded, so convolvers running the same IR
+    /// share one copy (see [`Self::share_ir`]).
+    ir_head: Arc<[f32]>,
 
     /// Doubled circular buffer, length = 2 * head_len.
     /// Invariant: after each `process()` iteration
@@ -75,9 +78,27 @@ impl DirectConvolver {
     ///
     /// **Allocates** — call from a non-real-time thread.
     pub fn new(ir_head: &[f32]) -> Self {
+        Self::with_head(Arc::from(ir_head))
+    }
+
+    /// A new convolver with the **same IR head** (shared, not copied) and a
+    /// fresh, silent history.
+    ///
+    /// **Allocates** (history only) — call from a non-real-time thread.
+    pub fn share_ir(&self) -> Self {
+        Self::with_head(Arc::clone(&self.ir_head))
+    }
+
+    /// Whether `self` and `other` run one shared copy of the IR head.
+    #[inline]
+    pub fn shares_ir_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.ir_head, &other.ir_head)
+    }
+
+    fn with_head(ir_head: Arc<[f32]>) -> Self {
         let head_len = ir_head.len();
         Self {
-            ir_head: ir_head.to_vec(),
+            ir_head,
             // Double-length buffer, zero-initialised (silent history).
             history: vec![0.0f32; 2 * head_len.max(1)],
             // Start at 0; the first wrap-decrement moves it to head_len-1.
@@ -107,8 +128,8 @@ impl DirectConvolver {
             self.history.fill(0.0);
         }
         self.write_pos = 0;
-        self.ir_head.clear();
-        self.ir_head.extend_from_slice(ir_head);
+        // A fresh allocation: convolvers sharing the old head keep it.
+        self.ir_head = Arc::from(ir_head);
     }
 
     /// Clear the sample history without reallocating.
@@ -527,6 +548,29 @@ mod tests {
                 (got - reference).abs() <= tolerance,
                 "len {len}: got {got}, reference {reference}"
             );
+        }
+    }
+
+    /// A `share_ir` twin shares the head, starts with silent history, and is
+    /// unaffected when the original loads a new IR.
+    #[test]
+    fn share_ir_twin_has_own_history_and_survives_reload() {
+        let ir = [0.5f32, 0.25, 0.125];
+        let mut original = DirectConvolver::new(&ir);
+        let mut scratch = [0.0f32; 4];
+        original.process(&[9.0; 4], &mut scratch);
+
+        let mut twin = original.share_ir();
+        assert!(twin.shares_ir_with(&original));
+        original.load_ir(&[1.0]);
+        assert!(!twin.shares_ir_with(&original));
+
+        let input = [1.0f32, 2.0, 0.0, 0.0];
+        let mut out = [0.0f32; 4];
+        twin.process(&input, &mut out);
+        let expected = convolve_block(&ir, &input);
+        for (got, want) in out.iter().zip(&expected) {
+            assert!((got - want).abs() < EPSILON, "{out:?} vs {expected:?}");
         }
     }
 

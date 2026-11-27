@@ -165,6 +165,31 @@ impl HybridConvolver {
         }
     }
 
+    /// A new convolver running the **same IR** as `self`, with fresh
+    /// (silent) state of its own.
+    ///
+    /// The head coefficients and tail spectra are shared, not recomputed —
+    /// building the twin skips every IR FFT and roughly halves the memory of
+    /// a mono IR on a stereo output.  Only histories, delay lines and working
+    /// buffers are allocated.
+    ///
+    /// **Allocates** (state only) — call from a non-real-time thread.
+    pub fn share_ir(&self) -> Self {
+        Self {
+            direct: self.direct.share_ir(),
+            tail: self.tail.share_ir(),
+            block_size: self.block_size,
+            carry: vec![0.0f32; self.block_size],
+            staged: vec![0.0f32; self.block_size],
+            pos: 0,
+        }
+    }
+
+    /// Whether `self` and `other` run one shared copy of the IR.
+    pub fn shares_ir_with(&self, other: &Self) -> bool {
+        self.direct.shares_ir_with(&other.direct) && self.tail.shares_ir_with(&other.tail)
+    }
+
     /// Audio block size this convolver was built with.
     #[inline]
     pub fn block_size(&self) -> usize {
@@ -700,5 +725,30 @@ mod tests {
 
         assert!(got.iter().all(|sample| sample.is_finite()));
         assert_close("nan-input", &got, &expected, EPSILON);
+    }
+
+    // ── Shared IR ────────────────────────────────────────────────────────────
+
+    /// A `share_ir` twin shares head and tail, starts silent (even when made
+    /// from a convolver mid-partition), and matches a fresh convolver.
+    #[test]
+    fn share_ir_twin_matches_fresh_convolver() {
+        let block_size = 16;
+        let ir: Vec<f32> = (0..90).map(|k| 1.0 / (k + 1) as f32).collect();
+        let input: Vec<f32> = (0..160).map(|n| (n as f32 * 0.29).sin()).collect();
+
+        let mut original = HybridConvolver::new(&ir, block_size);
+        let mut scratch = [0.0f32; 5];
+        original.process_any(&[1.0; 5], &mut scratch); // mid-partition
+        let mut twin = original.share_ir();
+        assert!(twin.shares_ir_with(&original));
+        assert!(!twin.shares_ir_with(&HybridConvolver::new(&ir, block_size)));
+
+        let mut got = vec![0.0f32; input.len()];
+        twin.process_any(&input, &mut got);
+        let mut fresh = HybridConvolver::new(&ir, block_size);
+        let mut expected = vec![0.0f32; input.len()];
+        fresh.process_any(&input, &mut expected);
+        assert_eq!(got, expected);
     }
 }

@@ -91,12 +91,15 @@ impl StereoConvolver {
     /// Create a stereo convolver from a **single mono IR** applied to both
     /// channels identically.
     ///
-    /// Each channel gets its own copy of the IR and its own FDL state, so
-    /// the stereo field of the input signal is preserved.
+    /// Both channels share one copy of the IR spectra (transformed once);
+    /// each keeps its own FDL state, so the stereo field of the input signal
+    /// is preserved.
     ///
     /// **Allocates** — call from a non-real-time thread.
     pub fn new_mono_ir(ir: &[f32], block_size: usize) -> Self {
-        Self::new(ir, ir, block_size)
+        let left = NonUniformPartitionEngine::new(ir, block_size);
+        let right = left.share_ir();
+        Self { left, right }
     }
 
     /// The audio block size both engines were built with.
@@ -597,5 +600,27 @@ mod tests {
         assert!((out_l[3] - 1.0).abs() < EPSILON, "out_l[3]={}", out_l[3]);
         // out_R must be silence (rr is empty).
         assert_approx("out_r", &out_r, &[0.0f32; BLOCK]);
+    }
+
+    /// A mono IR is transformed once and shared by both channels, with the
+    /// same output as building the two channels separately.
+    #[test]
+    fn mono_ir_channels_share_spectra() {
+        let ir: Vec<f32> = (0..BLOCK * 40).map(|k| 0.97f32.powi(k as i32)).collect();
+        let mut shared = StereoConvolver::new_mono_ir(&ir, BLOCK);
+        let mut separate = StereoConvolver::new(&ir, &ir, BLOCK);
+        assert!(shared.left.shares_ir_with(&shared.right));
+        assert!(!separate.left.shares_ir_with(&separate.right));
+
+        let (mut shared_l, mut shared_r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        let (mut separate_l, mut separate_r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        for step in 0..60 {
+            let in_l = [step as f32 * 0.01, 0.5, -0.25, 0.0];
+            let in_r = [0.0, -0.3, 0.1, step as f32 * -0.02];
+            shared.process(&in_l, &in_r, &mut shared_l, &mut shared_r);
+            separate.process(&in_l, &in_r, &mut separate_l, &mut separate_r);
+            assert_eq!(shared_l, separate_l, "left, block {step}");
+            assert_eq!(shared_r, separate_r, "right, block {step}");
+        }
     }
 }
