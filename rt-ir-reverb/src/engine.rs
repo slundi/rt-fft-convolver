@@ -39,6 +39,8 @@ use crate::params::{NUM_SLOTS, PREDELAY_MS_RANGE, ReverbParams};
 /// A slot's IR built into a ready-to-run stereo convolver.
 pub struct PreparedReverb {
     /// The built convolver, or `None` for a dry (empty / disabled) activation.
+    /// On arrival the processor swaps it into the crossfader and puts the
+    /// retired convolver (if any) back here for the controller to drop.
     conv: Option<ReverbConvolver>,
     /// `true` when the source slot was empty or disabled → render dry.
     dry: bool,
@@ -287,9 +289,6 @@ pub struct ReverbProcessor {
     // Reporting.
     active_slot: usize,
     num_partitions: usize,
-
-    // Retired convolvers awaiting off-thread reclaim.
-    retired: Vec<ReverbConvolver>,
 }
 
 impl ReverbProcessor {
@@ -327,7 +326,6 @@ impl ReverbProcessor {
                 wet_r: vec![0.0; block_size],
                 active_slot: params.current_slot,
                 num_partitions: 0,
-                retired: Vec::with_capacity(4),
             };
         me.apply_params(params);
         me
@@ -381,13 +379,6 @@ impl ReverbProcessor {
             .set_low_pass(self.sample_rate, params.high_cut_hz, BUTTERWORTH_Q);
     }
 
-    /// Reclaim retired convolvers off the audio thread; returns the count.
-    pub fn drain_retired(&mut self) -> usize {
-        let n = self.retired.len();
-        self.retired.clear();
-        n
-    }
-
     /// Render one stereo block.  All four slices must be `block_size` long.
     ///
     /// **Real-time safe** — no allocation, no locking.
@@ -435,27 +426,23 @@ impl ReverbProcessor {
     }
 
     /// Pull a freshly-built reverb (if any) and crossfade to it.
+    ///
+    /// The retired convolver is swapped back into the payload's `conv` slot.
+    /// The payload stays in the handoff, which recycles it to the controller:
+    /// its next publishes overwrite — and drop — it there.  So nothing is
+    /// pushed, freed, or accumulated on the audio thread.
     fn poll_activation(&mut self) {
-        let activation = {
-            let (payload, changed) = self.consumer.poll_changed();
-            match (changed, payload) {
-                (true, Some(p)) => Some((p.conv.take(), p.dry, p.slot, p.partitions)),
-                _ => None,
-            }
-        };
-
-        let Some((conv, dry, slot, partitions)) = activation else {
+        let (payload, changed) = self.consumer.poll_changed();
+        let Some(prepared) = payload.filter(|_| changed) else {
             return;
         };
-        self.active_slot = slot;
-        self.num_partitions = partitions;
+        self.active_slot = prepared.slot;
+        self.num_partitions = prepared.partitions;
 
-        match conv {
-            Some(c) => {
-                if let Some(old) = self.crossfader.start_fade(c, self.crossfade_samples) {
-                    self.retired.push(old);
-                }
-                self.wet_enabled = !dry;
+        match prepared.conv.take() {
+            Some(conv) => {
+                prepared.conv = self.crossfader.start_fade(conv, self.crossfade_samples);
+                self.wet_enabled = !prepared.dry;
             }
             // Dry activation: drop the wet path (instant; empty slots are rare).
             None => self.wet_enabled = false,
@@ -641,5 +628,31 @@ mod tests {
         assert_eq!(c.handle_midi(SlotEvent::ProgramChange(3)), Some(3));
         run(&mut proc, &vec![0.0; BLOCK], &vec![0.0; BLOCK]);
         assert_eq!(proc.active_slot(), 3);
+    }
+
+    /// A retired convolver goes back into the handoff payload (to
+    /// be dropped by the controller), not into a growing processor-side list.
+    #[test]
+    fn switch_returns_retired_convolver_through_handoff() {
+        let params = ReverbParams {
+            crossfade_ms: 5.0, // real fade so both engines coexist
+            ..flat_params()
+        };
+        let (mut c, mut proc) = ReverbController::new(BLOCK, SR, &params);
+        c.load_slot(0, stereo_impulse(1.0, 1.0)).unwrap();
+        c.load_slot(1, stereo_impulse(2.0, 2.0)).unwrap();
+        let silence = vec![0.0f32; BLOCK];
+
+        // First activation: the crossfader's `back` was empty → nothing retired.
+        c.activate(0);
+        run(&mut proc, &silence, &silence);
+        assert!(proc.consumer.current().expect("payload").conv.is_none());
+
+        // Second activation mid-fade: the previous `back` occupant comes back.
+        c.activate(1);
+        run(&mut proc, &silence, &silence);
+        assert!(proc.is_crossfading());
+        assert_eq!(proc.active_slot(), 1);
+        assert!(proc.consumer.current().expect("payload").conv.is_some());
     }
 }

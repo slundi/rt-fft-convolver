@@ -18,6 +18,27 @@
 //! pool and it is eventually overwritten (and dropped) by the **producer**.
 //! No deallocation ever happens on the audio thread.
 //!
+//! # Returning retired values to the producer
+//!
+//! The same recycling gives a free, bounded return path.  When the audio
+//! thread swaps an incoming engine out of the payload (e.g. into a
+//! crossfader), it moves the engine it **retires** back into the vacated
+//! payload slot instead of keeping it:
+//!
+//! ```ignore
+//! let (payload, changed) = consumer.poll_changed();
+//! if let Some(prepared) = payload.filter(|_| changed) {
+//!     if let Some(incoming) = prepared.conv.take() {
+//!         prepared.conv = crossfader.start_fade(incoming, fade_len); // retired
+//!     }
+//! }
+//! ```
+//!
+//! That buffer travels back through the pool and is dropped by a later
+//! [`IrPublisher::publish`] (at most two publishes on), on the control
+//! thread.  No queue, no allocation, and no more than a couple of retired
+//! payloads alive at once, however many activations occur.
+//!
 //! # Producer side
 //!
 //! [`IrPublisher::publish`] moves a prepared convolver into the buffer.  It is
@@ -114,6 +135,46 @@ impl<T: Send> IrConsumer<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts its own drops, standing in for a retired convolver.
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The return path the IR plugins rely on: a value the
+    /// consumer leaves in its payload is never dropped by a consumer poll,
+    /// and is dropped by the producer within two further publishes.
+    #[test]
+    fn value_returned_in_payload_is_dropped_by_producer_not_consumer() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (mut publisher, mut consumer) = ir_handoff::<Option<DropCounter>>();
+
+        publisher.publish(None);
+        let (payload, changed) = consumer.poll_changed();
+        assert!(changed);
+        // Audio thread: hand a "retired" value back through the payload.
+        *payload.expect("published") = Some(DropCounter(Arc::clone(&drops)));
+
+        for _ in 0..2 {
+            publisher.publish(None);
+            let _ = consumer.poll_changed();
+            let _ = consumer.poll();
+            assert_eq!(drops.load(Ordering::SeqCst), 0, "consumer dropped it");
+        }
+
+        publisher.publish(None);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "producer must drop the returned value"
+        );
+    }
 
     #[test]
     fn empty_until_first_publish() {

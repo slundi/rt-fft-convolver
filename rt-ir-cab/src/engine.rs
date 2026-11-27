@@ -14,9 +14,10 @@
 //!   and publishes them as a [`PreparedCab`].
 //! - [`CabProcessor`] lives on the audio thread.  Each block it polls the
 //!   handoff, crossfades to any freshly-built cab, and renders the signal
-//!   chain.  It never allocates: the incoming convolvers were built by the
-//!   controller and the retired ones are parked in a pre-sized `retired`
-//!   buffer for the controller to reclaim — never dropped on the audio thread.
+//!   chain.  It never allocates or frees: the incoming convolvers were built
+//!   by the controller, and each retired one is moved back into the payload
+//!   slot its replacement came from.  The triple buffer carries it back to the
+//!   controller, whose next publishes drop it — never on the audio thread.
 //!
 //! # Signal chain (per output channel, cab active)
 //!
@@ -47,8 +48,10 @@ use crate::params::{CabParams, NUM_SLOTS};
 /// Produced off the audio thread by [`CabController`] and handed to
 /// [`CabProcessor`] through the lock-free handoff.
 pub struct PreparedCab {
-    /// One convolver per output channel (moved into the crossfaders on arrival).
-    channels: Vec<HybridConvolver>,
+    /// One convolver per output channel.  On arrival the processor swaps each
+    /// into its crossfader and puts the retired convolver (if any) back in the
+    /// same slot, so this `Vec` is never resized or freed on the audio thread.
+    channels: Vec<Option<HybridConvolver>>,
     /// `true` when the source slot was empty or disabled → render dry.
     dry: bool,
     /// Source slot index (for the processor's read-only reporting).
@@ -217,7 +220,7 @@ impl CabController {
                 let src = ir
                     .channel(c % ir.num_channels())
                     .expect("channel index wrapped in range");
-                channels.push(self.build_convolver(src));
+                channels.push(Some(self.build_convolver(src)));
             }
             PreparedCab {
                 channels,
@@ -228,7 +231,7 @@ impl CabController {
             // Silence convolvers keep block sizes consistent; `dry` tells the
             // processor to ignore them and pass audio through.
             for _ in 0..self.num_channels {
-                channels.push(HybridConvolver::new(&[], self.block_size));
+                channels.push(Some(HybridConvolver::new(&[], self.block_size)));
             }
             PreparedCab {
                 channels,
@@ -249,12 +252,6 @@ impl CabController {
         } else {
             HybridConvolver::new(ir, self.block_size)
         }
-    }
-
-    /// Reclaim convolvers retired by the processor so they are dropped here,
-    /// off the audio thread.  Call periodically from the control thread.
-    pub fn reclaim(&mut self, processor: &mut CabProcessor) {
-        processor.drain_retired();
     }
 }
 
@@ -306,10 +303,6 @@ pub struct CabProcessor {
     active_slot: usize,
     /// Tail partition count of the active cab (for the CPU meter).
     num_partitions: usize,
-
-    /// Convolvers retired by crossfades, awaiting off-thread reclaim.  Pre-sized
-    /// so `process()` does not allocate under normal switching.
-    retired: Vec<HybridConvolver>,
 }
 
 impl CabProcessor {
@@ -335,9 +328,6 @@ impl CabProcessor {
             crossfade_samples: ms_to_samples(params.crossfade_ms, sample_rate),
             active_slot: params.current_slot,
             num_partitions: 0,
-            // Headroom for a few in-flight fades per channel before a push
-            // would allocate; the controller drains this off-thread.
-            retired: Vec::with_capacity(num_channels * 4),
         };
         me.apply_params(params);
         me
@@ -383,14 +373,6 @@ impl CabProcessor {
     #[inline]
     pub fn cpu_estimate(&self) -> usize {
         self.num_partitions * self.block_size
-    }
-
-    /// Take ownership of retired convolvers so the caller can drop them
-    /// off the audio thread.  Returns how many were reclaimed.
-    fn drain_retired(&mut self) -> usize {
-        let n = self.retired.len();
-        self.retired.clear();
-        n
     }
 
     /// Render one block.
@@ -448,34 +430,32 @@ impl CabProcessor {
     }
 
     /// Pull a new [`PreparedCab`] from the handoff (if any) and crossfade to it.
+    ///
+    /// Each retired convolver is swapped back into the payload slot its
+    /// replacement came from.  The payload stays in the handoff, which
+    /// recycles it to the controller: its next publishes overwrite — and
+    /// drop — it there.  So nothing is pushed, freed, or accumulated here,
+    /// and at most a couple of retired cabs are alive at any time.
     fn poll_activation(&mut self) {
-        // Extract the payload (moving its convolvers out) while the handoff is
-        // borrowed, then release the borrow before touching the channels.
-        let activation = {
-            let (payload, changed) = self.consumer.poll_changed();
-            match (changed, payload) {
-                (true, Some(p)) => Some((std::mem::take(&mut p.channels), p.dry, p.slot)),
-                _ => None,
-            }
-        };
-
-        let Some((incoming, dry, slot)) = activation else {
+        let (payload, changed) = self.consumer.poll_changed();
+        let Some(prepared) = payload.filter(|_| changed) else {
             return;
         };
 
-        self.active_slot = slot;
-        let cross = self.crossfade_samples;
+        self.active_slot = prepared.slot;
         // Report the incoming cab's tail size before the convolvers move.
-        self.num_partitions = incoming.first().map_or(0, HybridConvolver::num_partitions);
+        self.num_partitions = prepared
+            .channels
+            .first()
+            .and_then(Option::as_ref)
+            .map_or(0, HybridConvolver::num_partitions);
 
-        for (i, conv) in incoming.into_iter().enumerate() {
-            if let Some(ch) = self.channels.get_mut(i) {
-                if let Some(old) = ch.xfade.start_fade(conv, cross) {
-                    // Park the retired convolver; the controller drops it later.
-                    self.retired.push(old);
-                }
-                ch.wet_enabled = !dry;
+        let cross = self.crossfade_samples;
+        for (slot, ch) in prepared.channels.iter_mut().zip(self.channels.iter_mut()) {
+            if let Some(conv) = slot.take() {
+                *slot = ch.xfade.start_fade(conv, cross);
             }
+            ch.wet_enabled = !prepared.dry;
         }
     }
 }
@@ -675,8 +655,10 @@ mod tests {
         }
     }
 
+    /// A retired convolver goes back into the handoff payload (to
+    /// be dropped by the controller), not into a growing processor-side list.
     #[test]
-    fn crossfade_switch_retires_old_convolver_for_reclaim() {
+    fn crossfade_switch_returns_retired_convolver_through_handoff() {
         let params = CabParams {
             crossfade_ms: 5.0, // real fade so both engines coexist
             ..flat_params()
@@ -685,18 +667,24 @@ mod tests {
         controller.load_slot(0, impulse_ir(1.0)).unwrap();
         controller.load_slot(1, impulse_ir(2.0)).unwrap();
 
-        controller.activate(0);
         let mut input = vec![0.0f32; BLOCK];
         input[0] = 0.5;
-        let _ = run_block(&mut proc, &input);
 
-        // Switch to slot 1: the fade from the silent-initial front produced a
-        // retired convolver on the first activation already.
+        // First activation: the crossfaders' `back` was empty, so nothing is
+        // retired and the payload slots are left empty.
+        controller.activate(0);
+        let _ = run_block(&mut proc, &input);
+        let payload = proc.consumer.current().expect("payload");
+        assert!(payload.channels.iter().all(Option::is_none));
+
+        // Second activation mid-fade: the fade collapses, the previous `back`
+        // occupant is retired and handed back in every channel's slot.
         controller.activate(1);
         let _ = run_block(&mut proc, &input);
         assert!(proc.is_crossfading());
-
-        // Controller reclaims retired convolvers off the audio thread.
-        controller.reclaim(&mut proc);
+        assert_eq!(proc.active_slot(), 1);
+        let payload = proc.consumer.current().expect("payload");
+        assert_eq!(payload.channels.len(), 2);
+        assert!(payload.channels.iter().all(Option::is_some));
     }
 }
