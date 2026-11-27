@@ -114,4 +114,32 @@ mod tests {
             Err(LoaderError::NotImplemented { format: "Proteus" })
         ));
     }
+
+    /// Phrase the user-facing docs use to flag the missing loader.
+    const NO_LOADER_NOTICE: &str = "cannot load model files yet";
+
+    /// The README and the roadmap must warn that no model file can be
+    /// loaded exactly as long as the loaders are stubs.  When Phase 1.5
+    /// lands, this fails until the notices are removed (and vice versa).
+    #[test]
+    fn docs_flag_the_missing_loader_while_it_is_stubbed() {
+        // "Cannot load model files" is only true while *both* are stubs.
+        let stubbed = matches!(load_nam(&[]), Err(LoaderError::NotImplemented { .. }))
+            && matches!(load_proteus(&[]), Err(LoaderError::NotImplemented { .. }));
+        let documents = [
+            ("README.md", include_str!("../../README.md")),
+            (
+                "docs/Roadmap-01-neural-amp.md",
+                include_str!("../../docs/Roadmap-01-neural-amp.md"),
+            ),
+        ];
+        for (name, text) in documents {
+            assert_eq!(
+                text.contains(NO_LOADER_NOTICE),
+                stubbed,
+                "{name}: the \"{NO_LOADER_NOTICE}\" notice must be present \
+                 exactly while the model loaders are stubs"
+            );
+        }
+    }
 }

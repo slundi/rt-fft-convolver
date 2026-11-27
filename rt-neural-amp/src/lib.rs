@@ -16,12 +16,13 @@
 //!   (`cargo build -p rt-neural-amp --features nih`).  Kept off the
 //!   default build so `cargo test` / `clippy` stay fast and offline.
 //!
-//! # Model loading
+//! # Model loading — not available yet
 //!
-//! The NAM / Proteus JSON loader is intentionally *not* wired into this
-//! crate in Phase 2 — see [`rt_neural_core::loader`] for its stub.  Slots
-//! are populated programmatically in tests and (Phase 1.5) will accept a
-//! JSON-parsed [`PreparedModel`](rt_neural_core::PreparedModel).
+//! **`rt-neural-amp` cannot load model files yet.**  The NAM / Proteus JSON
+//! loader is a stub until Phase 1.5 (see [`rt_neural_core::loader`]), so
+//! the plugin passes audio through dry.  Slots can only be populated
+//! programmatically with a pre-built
+//! [`PreparedModel`](rt_neural_core::PreparedModel), as the tests do.
 
 pub mod block;
 pub mod engine;

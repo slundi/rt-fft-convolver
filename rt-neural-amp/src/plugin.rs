@@ -14,15 +14,20 @@
 //! - `process()` only polls the lock-free handoff for freshly-published
 //!   models, applies the smoothed parameters, and renders — allocation-free.
 //!
-//! # Known Phase-3/4 follow-ups
+//! # Status: no model files yet
 //!
-//! - The NAM / Proteus JSON loader is stubbed in
-//!   [`rt_neural_core::loader`]; model loading is triggered via
-//!   [`load_slot`](NeuralAmpController::load_slot) with a
-//!   pre-built [`PreparedModel`](rt_neural_core::PreparedModel) for now.
-//! - The `nice-plug-egui` editor (slot rack, input meter with sweet-spot
-//!   indicator, model metadata, MIDI activity LED) is Phase 3.
-//! - `lv2lint` / `clap-validator` / `pluginval` host validation is Phase 4.
+//! **The plugin cannot load model files yet.**  The NAM / Proteus JSON
+//! loader is stubbed in [`rt_neural_core::loader`] (Phase 1.5).  Dropping a
+//! file on a slot pad logs an error and leaves the slot empty (dry
+//! passthrough); the editor shows a notice saying so.  Slots can only be
+//! filled programmatically via
+//! [`load_slot`](NeuralAmpController::load_slot) with a pre-built
+//! [`PreparedModel`](rt_neural_core::PreparedModel), as the tests do.
+//!
+//! # Known follow-ups
+//!
+//! - Phase 1.5: the NAM / Proteus parsers.
+//! - Phase 4: `lv2lint` / `clap-validator` / `pluginval` host validation.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -449,6 +454,13 @@ impl NiceEguiApp for NeuralAmpEditor {
                     setter.end_set_parameter(&params.current_slot);
                 }
             }
+            // The NAM / Proteus parsers are not implemented yet (Phase 1.5):
+            // say so rather than let drops vanish silently.
+            ui.colored_label(
+                egui::Color32::from_rgb(0xe0, 0xb0, 0x40),
+                "Model file loading is not available yet (NAM / Proteus loader \
+                 pending) — dropped files are not loaded.",
+            );
             ui.separator();
 
             // ── Input meter with sweet-spot band ──────────────────
@@ -662,12 +674,13 @@ impl Plugin for NeuralAmpPlugin {
                     // Phase 1.5 will invoke `rt_neural_core::loader::load_nam`
                     // (or `load_proteus`) on the file bytes and hand the
                     // resulting `PreparedModel` to `controller.load_slot`.
-                    // For Phase 3 we log a clear diagnostic and leave the
+                    // Until then we log a clear diagnostic and leave the
                     // slot untouched — the plugin still passes audio through
                     // dry, and the metadata mirror keeps its existing
                     // "unknown" entry for the target slot.
                     nice_error!(
-                        "model loader not implemented in Phase 3; slot {slot} left unchanged"
+                        "cannot load model files yet (NAM / Proteus loader is \
+                         Phase 1.5); slot {slot} left unchanged"
                     );
                     #[cfg(feature = "gui")]
                     {

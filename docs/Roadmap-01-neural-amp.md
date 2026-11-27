@@ -1,5 +1,13 @@
 # Roadmap: `rt-neural-amp` (Neural Amp Modeling Plugin)
 
+> **⚠️ Status: `rt-neural-amp` cannot load model files yet.**  The NAM /
+> Proteus loader ([Phase 1.5](#phase-15-model-file-loader)) is a stub that
+> returns `LoaderError::NotImplemented`.  The plugin builds, runs and passes
+> audio through dry, but dropping a `.nam` / `.json` file on a slot does not
+> load it.  Everything downstream of the loader (inference, slot bank,
+> crossfade, MIDI, editor) is implemented and tested with programmatically
+> built models.
+
 Real-time neural amp / pedal modelling plugin.  Runs a pre-trained
 inference graph over each audio sample to emulate a specific piece of
 gear (amp head, preamp, distortion pedal).
@@ -127,7 +135,25 @@ Internal crate, not published to crates.io initially.
   - Off-RT load via `nih-plug` background task.
   - Lock-free swap via `arc-swap` or `triple_buffer`.
 
-## Phase 2: `rt-neural-amp` plugin ✅
+## Phase 1.5: Model file loader
+
+**Not started — blocks real-world use.**  `rt_neural_core::loader::load_nam`
+and `load_proteus` are stubs returning `LoaderError::NotImplemented`, so no
+model file can be loaded and the plugin only passes audio through dry.
+
+- [ ] **NAM** (`.nam` JSON) parser → `PreparedModel` (LSTM + WaveNet).
+- [ ] **Proteus / GuitarML** (`.json`) parser → `PreparedModel::Lstm`.
+- [ ] Weight transposition into the gate-major / channel-major layouts
+  (see the Phase 0 loader decision); shapes validated by the
+  `Result`-returning model constructors.
+- [ ] Wire the plugin's `NeuralAmpTask::Load` (drag-and-drop, restored
+  `Model File N` paths) to the parsers, and populate `ModelMetadata`.
+- [ ] Integration tests against reference model files.
+- [ ] Remove the "cannot load model files yet" notices: this roadmap's
+  status banner, the README, the editor notice, and the crate docs.
+  (`rt-neural-core`'s loader tests fail until the docs match the loader.)
+
+## Phase 2: `rt-neural-amp` plugin ✅ (except model loading — Phase 1.5)
 
 - **I/O**:
   - Mono in → mono out (models are inherently mono).
@@ -159,7 +185,7 @@ Notes:
   crossfade, MIDI, CPU meter — is fully functional and exercised by
   unit tests using programmatically-built models.
 
-## Phase 3: UI ✅
+## Phase 3: UI ✅ (drag-and-drop waits on the Phase 1.5 loader)
 
 - **`nih-plug-egui`** — [decided]: matches the `rt-ir-cab` choice.
   Editor is feature-gated behind `--features gui` so the default
@@ -170,7 +196,8 @@ Notes:
   `rt-ir-plugin-core`).  Drag-and-drop dispatches
   `NeuralAmpTask::Load` (the loader is still stubbed under Phase 1.5,
   but the drag-drop plumbing is fully wired end-to-end so it starts
-  working the moment the loader lands).
+  working the moment the loader lands).  Until then the editor shows a
+  notice that model files cannot be loaded, and the task logs an error.
 - **Input meter** with a "sweet spot" indicator.  The band
   defaults to −18 dBFS ±3 dB (community-standard NAM training level)
   and is overridden per-slot by

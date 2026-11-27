@@ -91,6 +91,17 @@ R→R) needed for stereo-microphone IR captures.  Both types expose the same
 [`StereoConvolver`]: https://docs.rs/rt-fft-convolver/latest/rt_fft_convolver/struct.StereoConvolver.html
 [`TrueStereoConvolver`]: https://docs.rs/rt-fft-convolver/latest/rt_fft_convolver/struct.TrueStereoConvolver.html
 
+## Workspace plugins
+
+This repository also builds a family of audio plugins on top of the
+library; each has a roadmap under [`docs/`](docs/) (`Roadmap-##-*.md`)
+that tracks its status.
+
+> **⚠️ `rt-neural-amp` cannot load model files yet.**  Its NAM / Proteus
+> loader is a Phase 1.5 stub, so the plugin passes audio through dry and
+> dropped `.nam` / `.json` files are not loaded.  See
+> [docs/Roadmap-01-neural-amp.md](docs/Roadmap-01-neural-amp.md).
+
 ## 🤝 Contributing
 
 **rt-fft-convolver** is developed on Codeberg and mirrored to GitHub.
