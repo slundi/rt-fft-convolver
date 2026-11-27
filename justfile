@@ -6,7 +6,7 @@
 # --- Variables ---
 
 # Plugin packages that produce CLAP/VST3 bundles.
-plugins := "rt-ir-cab rt-ir-reverb"
+plugins := "rt-ir-cab rt-ir-reverb rt-adaptive rt-drive rt-fdn-reverb rt-limiter rt-loudness-meter rt-neural-amp rt-multiband rt-physical rt-pitch rt-spectral rt-vox"
 # Feature set for a shipping build (includes the egui editor → needs X11/OpenGL).
 gui_features := "gui"
 
@@ -38,8 +38,11 @@ lint:
 
 # Clippy the egui editors (needs the X11/OpenGL dev libraries).
 lint-gui:
-    cargo clippy -p rt-ir-cab --features {{gui_features}} -- -D warnings
-    cargo clippy -p rt-ir-reverb --features {{gui_features}} -- -D warnings
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for p in {{plugins}}; do
+        cargo clippy -p "$p" --features {{gui_features}} -- -D warnings
+    done
 
 # Clippy a plugin's egui editor in an ad-hoc Nix devshell that supplies the
 # GL/X11/xcb/wayland dev libs the `gui` feature needs. Usage: just check-gui rt-vox
@@ -125,8 +128,11 @@ ci: fmt-check lint test
 
 # The GUI CI gate (run where X11/OpenGL is available).
 ci-gui: lint-gui
-    cargo build -p rt-ir-cab --features {{gui_features}}
-    cargo build -p rt-ir-reverb --features {{gui_features}}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for p in {{plugins}}; do
+        cargo build -p "$p" --features {{gui_features}}
+    done
 
 # The full pipeline (use inside `nix develop`).
 ci-all: fmt lint test health-check scan-secrets
