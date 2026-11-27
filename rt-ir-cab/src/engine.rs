@@ -386,6 +386,12 @@ impl CabProcessor {
         self.block_size
     }
 
+    /// Number of output channels the processor renders.
+    #[inline]
+    pub fn num_channels(&self) -> usize {
+        self.channels.len()
+    }
+
     /// Slot index the processor is currently rendering.
     #[inline]
     pub fn active_slot(&self) -> usize {

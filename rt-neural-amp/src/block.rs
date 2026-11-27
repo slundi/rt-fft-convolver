@@ -1,99 +1,41 @@
-//! [`MonoBlockAdapter`] — bridges a host's variable-length buffers to the
-//! fixed block size the crossfader / processor need.
+//! [`MonoBlockAdapter`] — the neural amp's host-buffer adapter: the shared
+//! fixed-block [`BufferedBlockAdapter`] around a [`NeuralAmpProcessor`].
 //!
-//! [`NeuralAmpProcessor::process`](crate::engine::NeuralAmpProcessor::process)
-//! renders exactly `block_size` samples per call because the underlying
-//! [`SlotCrossfader`](rt_ir_plugin_core::SlotCrossfader) is block-based
-//! (a fade advances by a whole block's worth of gains at once).  Hosts
-//! deliver buffers of arbitrary length, so this adapter buffers input
-//! until a full block is available, renders it, and drains the result —
-//! introducing a **constant latency of `block_size` samples** which the
-//! plugin reports to the host.
+//! [`NeuralAmpProcessor::process`] renders exactly `block_size` samples per
+//! call (its [`SlotCrossfader`](rt_ir_plugin_core::SlotCrossfader) state and
+//! scratch are block-sized), so the adapter collects whole blocks and plays
+//! each result back one block later — a constant `block_size` latency,
+//! reported to the host.
 //!
-//! Neural amp models are inherently mono ("mono in → mono out"); a stereo
-//! host either duplicates the mono input or hosts two plugin instances
-//! (roadmap Phase 2, "second instance for stereo").  This adapter is the
-//! mono analogue of `rt_ir_cab::StereoBlockAdapter`.
-//!
-//! Every scratch buffer is pre-sized at construction, so
-//! [`process_buffer`](MonoBlockAdapter::process_buffer) never allocates.
+//! Neural amp models are inherently mono: build it with `inputs = 1`; one
+//! output, written to the first host channel.
+
+use rt_ir_plugin_core::{BlockProcessor, BufferedBlockAdapter};
 
 use crate::engine::NeuralAmpProcessor;
 use crate::params::NeuralAmpParams;
 
-/// Fixed-block adapter around a mono [`NeuralAmpProcessor`].
-pub struct MonoBlockAdapter {
-    processor: NeuralAmpProcessor,
-    block_size: usize,
+/// Fixed-block, in-place adapter around a mono [`NeuralAmpProcessor`].
+pub type MonoBlockAdapter = BufferedBlockAdapter<NeuralAmpProcessor>;
 
-    /// One block of pending input being filled.
-    input_buf: Vec<f32>,
-    /// The most recently rendered block being drained.
-    output_buf: Vec<f32>,
-    /// Shared fill / drain cursor in `0..block_size`.
-    cursor: usize,
-}
+impl BlockProcessor for NeuralAmpProcessor {
+    type Params = NeuralAmpParams;
 
-impl MonoBlockAdapter {
-    /// Wrap `processor`.  `block_size` must equal
-    /// `processor.block_size()` — a debug assertion catches mismatches.
-    pub fn new(processor: NeuralAmpProcessor, block_size: usize) -> Self {
-        assert!(block_size > 0, "block_size must be > 0");
-        Self {
-            processor,
-            block_size,
-            input_buf: vec![0.0f32; block_size],
-            // Primed with silence → the first `block_size` outputs are the
-            // reported latency.
-            output_buf: vec![0.0f32; block_size],
-            cursor: 0,
-        }
+    fn block_size(&self) -> usize {
+        NeuralAmpProcessor::block_size(self)
     }
 
-    /// Latency the adapter introduces, in samples (equal to the block size).
-    #[inline]
-    pub fn latency_samples(&self) -> usize {
-        self.block_size
+    fn num_outputs(&self) -> usize {
+        1
     }
 
-    /// Borrow the wrapped processor (e.g. to poll activations, apply
-    /// parameter updates, or read the CPU meter).
-    #[inline]
-    pub fn processor_mut(&mut self) -> &mut NeuralAmpProcessor {
-        &mut self.processor
-    }
-
-    /// Process a host mono channel **in place**.
-    ///
-    /// The channel is walked in segments that end at the next block
-    /// boundary.  Each segment is:
-    /// 1. Copied into the pending-input block (before being overwritten, so
-    ///    aliased in/out buffers stay correct).
-    /// 2. Overwritten with the matching span of the previously-rendered block.
-    /// 3. When the pending block is full, it is rendered and becomes the
-    ///    next drain source.
-    ///
-    /// **Real-time safe** — no allocation.
-    pub fn process_buffer(&mut self, channel: &mut [f32], params: &NeuralAmpParams) {
-        let mut start = 0;
-        while start < channel.len() {
-            let take = (self.block_size - self.cursor).min(channel.len() - start);
-            let host = start..start + take;
-            let block = self.cursor..self.cursor + take;
-
-            self.input_buf[block.clone()].copy_from_slice(&channel[host.clone()]);
-            channel[host].copy_from_slice(&self.output_buf[block]);
-
-            self.cursor += take;
-            start += take;
-            if self.cursor == self.block_size {
-                // `input_buf` and `output_buf` are distinct fields, so these
-                // simultaneous borrows are allowed and allocation-free.
-                self.processor
-                    .process(&self.input_buf, &mut self.output_buf, params);
-                self.cursor = 0;
-            }
-        }
+    fn process_block(
+        &mut self,
+        inputs: &[&[f32]],
+        outputs: &mut [&mut [f32]],
+        params: &NeuralAmpParams,
+    ) {
+        self.process(inputs[0], outputs[0], params);
     }
 }
 
@@ -110,7 +52,7 @@ mod tests {
         let params = NeuralAmpParams::default();
         let block_size = 32;
         let (_controller, processor) = NeuralAmpController::new(block_size, 48_000, &params);
-        let adapter = MonoBlockAdapter::new(processor, block_size);
+        let adapter = MonoBlockAdapter::new(processor, 1);
         assert_eq!(adapter.latency_samples(), block_size);
     }
 
@@ -121,7 +63,7 @@ mod tests {
         let params = NeuralAmpParams::default();
         let block_size = 8;
         let (_controller, processor) = NeuralAmpController::new(block_size, 48_000, &params);
-        let mut adapter = MonoBlockAdapter::new(processor, block_size);
+        let mut adapter = MonoBlockAdapter::new(processor, 1);
 
         // First `block_size` samples: primed with the silent output buffer.
         // Subsequent samples should match the earlier inputs (delayed by
@@ -130,7 +72,7 @@ mod tests {
             .map(|index| index as f32 * 0.01)
             .collect();
         let mut buffer = stream.clone();
-        adapter.process_buffer(&mut buffer, &params);
+        adapter.process_buffer(&mut [buffer.as_mut_slice()], &params);
 
         // Positions 0..block_size are latency (silence).
         for value in &buffer[..block_size] {
@@ -165,7 +107,7 @@ mod tests {
 
         let render = |chunks: &[usize]| -> Vec<f32> {
             let (_controller, processor) = NeuralAmpController::new(block_size, 48_000, &params);
-            let mut adapter = MonoBlockAdapter::new(processor, block_size);
+            let mut adapter = MonoBlockAdapter::new(processor, 1);
             let mut buffer = stream.clone();
             let mut start = 0;
             for &chunk in chunks.iter().cycle() {
@@ -173,7 +115,7 @@ mod tests {
                     break;
                 }
                 let end = (start + chunk).min(buffer.len());
-                adapter.process_buffer(&mut buffer[start..end], &params);
+                adapter.process_buffer(&mut [&mut buffer[start..end]], &params);
                 start = end;
             }
             buffer

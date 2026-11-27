@@ -42,6 +42,9 @@ None strictly required.  Optional reuse:
   produce denormals when the signal decays.
 - `CrossfadingConvolver` design pattern — reuse for model swap
   (`from_model → to_model` linear crossfade over N samples).
+- `rt_ir_plugin_core::BufferedBlockAdapter` — the plugin's `MonoBlockAdapter`
+  is this shared host-buffer adapter (via a `BlockProcessor` impl on
+  `NeuralAmpProcessor`), not a private copy.
 
 ## Phase 0: Algorithm & format decisions ✅
 

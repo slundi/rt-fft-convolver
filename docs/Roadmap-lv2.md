@@ -78,6 +78,14 @@ Internal crate reused by both plugins.  Not published to crates.io.
   - Equal-power blend via a rotation recurrence (no per-sample `sin`/`cos`,
     no table).  Runs two convolvers in parallel during the transition and
     hands the retired one back for off-RT disposal.
+- [x] **Host-buffer adapters** (`block` module, shared by cab, reverb and
+  `rt-neural-amp` instead of three per-plugin copies):
+  - `BlockProcessor` trait (`block_size`, `num_outputs`, `process_block`, with
+    an associated `Params` type for processors that take per-call params).
+  - `DirectBlockAdapter<P>` — chunks host buffers to `≤ block_size`, **zero
+    latency** (cab).  `BufferedBlockAdapter<P>` — whole `block_size` blocks,
+    `block_size` latency (reverb, neural amp).  Both in place,
+    allocation-free, mono fan-out for missing host inputs.
 
 ## Phase 1: `rt-ir-cab` plugin
 
@@ -92,7 +100,8 @@ Guitar / bass cabinet simulator.
 
 - [x] **I/O**:
   - Mono in → stereo out (default), stereo in → stereo out — two
-    `AudioIOLayout`s; a `StereoBlockAdapter` cuts variable host buffers into
+    `AudioIOLayout`s; `StereoBlockAdapter` (= the shared
+    `DirectBlockAdapter<CabProcessor>`) cuts variable host buffers into
     `≤ block_size` chunks rendered by `HybridConvolver::process_any`, which
     splits at partition boundaries — **0 samples** of reported latency.
   - Uses `HybridConvolver` per output channel (via `SlotCrossfader`).
@@ -129,8 +138,9 @@ Convolution reverb with true-stereo support.
 > pack are Phase 4/5.
 
 - [x] **I/O**:
-  - Stereo in → stereo out; a `StereoBlockAdapter` bridges variable host
-    buffers to the fixed convolver block (reports `block_size` latency).
+  - Stereo in → stereo out; `StereoBlockAdapter` (= the shared
+    `BufferedBlockAdapter<ReverbProcessor>`) bridges variable host buffers
+    to the fixed convolver block (reports `block_size` latency).
   - `TrueStereoConvolver` for 4-channel IRs (L→L, L→R, R→L, R→R),
     `StereoConvolver` for 1/2/3-channel IRs — chosen per IR in the controller.
 - [x] **Slot controls** (× 8):

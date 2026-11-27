@@ -12,6 +12,7 @@
 //! | [`midi`]      | Program-Change / CC → slot-index routing.                    |
 //! | [`crossfade`] | [`SlotCrossfader`] — parametric equal-power IR crossfade.     |
 //! | [`dsp`]       | Shared DSP: [`Biquad`] EQ + [`db_to_gain`].                  |
+//! | [`block`]     | Host-buffer adapters behind the [`BlockProcessor`] trait.    |
 //!
 //! # Threading model
 //!
@@ -23,6 +24,7 @@
 //!   lock-free [`handoff`] and runs [`SlotCrossfader::process`].  Never
 //!   allocates, locks, or blocks.
 
+pub mod block;
 pub mod crossfade;
 pub mod dsp;
 pub mod handoff;
@@ -31,6 +33,7 @@ pub mod midi;
 pub mod slot;
 pub mod ui;
 
+pub use block::{BlockProcessor, BufferedBlockAdapter, DirectBlockAdapter};
 pub use crossfade::{MonoConvolver, SlotCrossfader, ms_to_samples};
 pub use dsp::{BUTTERWORTH_Q, BYPASS_FADE_MS, Biquad, LinearRamp, db_to_gain};
 pub use handoff::{IrConsumer, IrPublisher, ir_handoff};

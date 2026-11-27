@@ -506,7 +506,7 @@ impl Plugin for ReverbPlugin {
             }
         }
 
-        let adapter = StereoBlockAdapter::new(processor);
+        let adapter = StereoBlockAdapter::new(processor, 2);
         context.set_latency_samples(adapter.latency_samples() as u32);
 
         *self.controller.lock().unwrap() = Some(controller);
@@ -579,7 +579,7 @@ impl Plugin for ReverbPlugin {
         let snapshot = self.params.snapshot();
         if let Some(adapter) = self.adapter.as_mut() {
             adapter.processor_mut().apply_params(&snapshot);
-            adapter.process_buffer(buffer.as_slice());
+            adapter.process_buffer(buffer.as_slice(), &());
         }
 
         ProcessStatus::Normal

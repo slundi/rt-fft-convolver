@@ -30,7 +30,7 @@ fn render(adapter: &mut StereoBlockAdapter, input: &[f32]) -> (Vec<f32>, Vec<f32
     let mut r = vec![0.0f32; input.len()];
     {
         let mut chans: [&mut [f32]; 2] = [&mut l, &mut r];
-        adapter.process_buffer(&mut chans);
+        adapter.process_buffer(&mut chans, &());
     }
     (l, r)
 }
@@ -43,7 +43,7 @@ fn loaded_cab_is_audible_from_the_first_sample() {
     controller.activate(0);
 
     // The cab advertises zero latency: no block of silence up front.
-    let mut adapter = StereoBlockAdapter::new(processor, false);
+    let mut adapter = StereoBlockAdapter::new(processor, 1);
     assert_eq!(adapter.latency_samples(), 0);
 
     let input = vec![0.25f32; BLOCK];
@@ -71,7 +71,7 @@ fn odd_host_buffer_sizes_match_whole_blocks() {
             .load_slot(0, PreparedIr::from_channels(vec![ir], SR))
             .unwrap();
         controller.activate(0);
-        let mut adapter = StereoBlockAdapter::new(processor, false);
+        let mut adapter = StereoBlockAdapter::new(processor, 1);
 
         let total = BLOCK * 12;
         let input: Vec<f32> = (0..total).map(|n| (n as f32 * 0.13).sin() * 0.5).collect();
@@ -105,7 +105,7 @@ fn midi_program_change_selects_a_loaded_slot() {
     // Program Change 5 routes to slot 5.
     assert_eq!(controller.handle_midi(SlotEvent::ProgramChange(5)), Some(5));
 
-    let mut adapter = StereoBlockAdapter::new(processor, false);
+    let mut adapter = StereoBlockAdapter::new(processor, 1);
     let input = vec![0.1f32; BLOCK];
     // The first rendered block picks up the activation.
     render(&mut adapter, &input);
@@ -118,7 +118,7 @@ fn empty_bank_is_undelayed_dry_passthrough() {
     // with no added latency.
     let params = flat_params();
     let (_controller, processor) = CabController::new(BLOCK, SR, 2, &params);
-    let mut adapter = StereoBlockAdapter::new(processor, false);
+    let mut adapter = StereoBlockAdapter::new(processor, 1);
 
     let input: Vec<f32> = (0..BLOCK).map(|i| (i as f32) * 0.01).collect();
     let (l, r) = render(&mut adapter, &input);

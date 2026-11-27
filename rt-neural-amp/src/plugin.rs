@@ -673,7 +673,7 @@ impl Plugin for NeuralAmpPlugin {
         let current_slot = self.params.current_slot.value() as usize;
         let _ = controller.activate(current_slot);
 
-        let adapter = MonoBlockAdapter::new(processor, BLOCK_SIZE);
+        let adapter = MonoBlockAdapter::new(processor, 1);
         context.set_latency_samples(adapter.latency_samples() as u32);
 
         *self.controller.lock().unwrap() = Some(controller);
@@ -770,7 +770,7 @@ impl Plugin for NeuralAmpPlugin {
                 self.input_meter_dbfs
                     .store(dbfs.to_bits(), Ordering::Relaxed);
 
-                adapter.process_buffer(channel, &snapshot);
+                adapter.process_buffer(std::slice::from_mut(channel), &snapshot);
             }
 
             // Update CPU meter (last-block cost / block size).

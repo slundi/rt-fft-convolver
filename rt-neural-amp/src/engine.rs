@@ -398,6 +398,12 @@ impl NeuralAmpProcessor {
         }
     }
 
+    /// Fixed render block size [`process`](Self::process) requires.
+    #[inline]
+    pub fn block_size(&self) -> usize {
+        self.block_size
+    }
+
     /// Update the crossfade time from a possibly-smoothed parameter value.
     ///
     /// Called at the top of each block from the plugin wrapper.  Real-time

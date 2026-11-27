@@ -29,7 +29,7 @@ fn render(adapter: &mut StereoBlockAdapter, l: &[f32], r: &[f32]) -> (Vec<f32>, 
     let mut wr = r.to_vec();
     {
         let mut chans: [&mut [f32]; 2] = [&mut wl, &mut wr];
-        adapter.process_buffer(&mut chans);
+        adapter.process_buffer(&mut chans, &());
     }
     (wl, wr)
 }
@@ -41,7 +41,7 @@ fn loaded_reverb_produces_finite_audio_after_latency() {
     controller.load_slot(0, stereo_impulse(1.0)).unwrap();
     controller.activate(0);
 
-    let mut adapter = StereoBlockAdapter::new(processor);
+    let mut adapter = StereoBlockAdapter::new(processor, 2);
     assert_eq!(adapter.latency_samples(), BLOCK);
 
     let input = vec![0.2f32; BLOCK];
@@ -61,7 +61,7 @@ fn loaded_reverb_produces_finite_audio_after_latency() {
 fn empty_bank_is_dry_passthrough_delayed() {
     let params = flat_params();
     let (_controller, processor) = ReverbController::new(BLOCK, SR, &params);
-    let mut adapter = StereoBlockAdapter::new(processor);
+    let mut adapter = StereoBlockAdapter::new(processor, 2);
 
     let input: Vec<f32> = (0..BLOCK).map(|i| i as f32 * 0.01).collect();
     render(&mut adapter, &input, &input); // latency block
@@ -79,7 +79,7 @@ fn midi_program_change_selects_slot() {
     controller.load_slot(6, stereo_impulse(1.0)).unwrap();
     assert_eq!(controller.handle_midi(SlotEvent::ProgramChange(6)), Some(6));
 
-    let mut adapter = StereoBlockAdapter::new(processor);
+    let mut adapter = StereoBlockAdapter::new(processor, 2);
     let input = vec![0.1f32; BLOCK];
     render(&mut adapter, &input, &input);
     render(&mut adapter, &input, &input);

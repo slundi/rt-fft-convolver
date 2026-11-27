@@ -1,88 +1,36 @@
-//! [`StereoBlockAdapter`] — bridges variable-length host buffers to the fixed
-//! block size the reverb convolvers require, introducing a constant
-//! `block_size` latency (reported to the host).
+//! [`StereoBlockAdapter`] — the reverb's host-buffer adapter: the shared
+//! fixed-block [`BufferedBlockAdapter`] around a [`ReverbProcessor`].
 //!
-//! Same pattern as the cab's adapter, but stereo in / stereo out.  All buffers
-//! are pre-allocated, so [`process_buffer`](StereoBlockAdapter::process_buffer)
-//! never allocates.
+//! The reverb's partitioned convolvers need whole `block_size` blocks, so the
+//! adapter collects them and plays each result back one block later — a
+//! constant `block_size` latency, reported to the host.  Stereo in, stereo
+//! out (a mono host buffer feeds both inputs).
+
+use rt_ir_plugin_core::{BlockProcessor, BufferedBlockAdapter};
 
 use crate::engine::ReverbProcessor;
 
-/// Fixed-block adapter around a stereo [`ReverbProcessor`].
-pub struct StereoBlockAdapter {
-    proc: ReverbProcessor,
-    block_size: usize,
-    in_l: Vec<f32>,
-    in_r: Vec<f32>,
-    out_l: Vec<f32>,
-    out_r: Vec<f32>,
-    pos: usize,
-}
+/// Fixed-block, in-place adapter around a stereo [`ReverbProcessor`]; build
+/// it with `inputs = 2`.
+pub type StereoBlockAdapter = BufferedBlockAdapter<ReverbProcessor>;
 
-impl StereoBlockAdapter {
-    /// Wrap a stereo [`ReverbProcessor`].
-    pub fn new(proc: ReverbProcessor) -> Self {
-        let block_size = proc.block_size();
-        Self {
-            proc,
-            block_size,
-            in_l: vec![0.0; block_size],
-            in_r: vec![0.0; block_size],
-            out_l: vec![0.0; block_size],
-            out_r: vec![0.0; block_size],
-            pos: 0,
-        }
+impl BlockProcessor for ReverbProcessor {
+    type Params = ();
+
+    fn block_size(&self) -> usize {
+        ReverbProcessor::block_size(self)
     }
 
-    /// Latency the adapter introduces, in samples (the block size).
-    #[inline]
-    pub fn latency_samples(&self) -> usize {
-        self.block_size
+    fn num_outputs(&self) -> usize {
+        2
     }
 
-    /// Borrow the wrapped processor (e.g. to apply parameter updates).
-    #[inline]
-    pub fn processor_mut(&mut self) -> &mut ReverbProcessor {
-        &mut self.proc
-    }
-
-    /// Process a stereo host buffer **in place** (`channels[0]` = L,
-    /// `channels[1]` = R).  Accepts any length; fed from `Buffer::as_slice`.
-    ///
-    /// **Real-time safe** — no allocation.
-    pub fn process_buffer(&mut self, channels: &mut [&mut [f32]]) {
-        if channels.len() < 2 {
-            return;
-        }
-        let len = channels[0].len().min(channels[1].len());
-        let (left, right) = channels.split_at_mut(1);
-        let (left, right) = (&mut *left[0], &mut *right[0]);
-
-        // Work in segments that end at the next block boundary: whole-slice
-        // copies instead of six bounds-checked indexings per sample.
-        let mut start = 0;
-        while start < len {
-            let take = (self.block_size - self.pos).min(len - start);
-            let host = start..start + take;
-            let block = self.pos..self.pos + take;
-
-            // Stage the input before overwriting it (host buffers are in
-            // place), then drain the previously rendered block.
-            self.in_l[block.clone()].copy_from_slice(&left[host.clone()]);
-            self.in_r[block.clone()].copy_from_slice(&right[host.clone()]);
-            left[host.clone()].copy_from_slice(&self.out_l[block.clone()]);
-            right[host].copy_from_slice(&self.out_r[block]);
-
-            self.pos += take;
-            start += take;
-            if self.pos == self.block_size {
-                // `proc` and the four scratch vecs are distinct fields → these
-                // simultaneous borrows are allowed and allocation-free.
-                self.proc
-                    .process(&self.in_l, &self.in_r, &mut self.out_l, &mut self.out_r);
-                self.pos = 0;
-            }
-        }
+    fn process_block(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]], _: &()) {
+        let (in_l, in_r) = (inputs[0], inputs.get(1).copied().unwrap_or(inputs[0]));
+        let [out_l, out_r] = outputs else {
+            return; // the buffered adapter always passes both outputs
+        };
+        self.process(in_l, in_r, out_l, out_r);
     }
 }
 
@@ -99,7 +47,7 @@ mod tests {
     fn reports_block_size_latency() {
         let params = ReverbParams::default();
         let (_c, proc) = ReverbController::new(BLOCK, SR, &params);
-        let adapter = StereoBlockAdapter::new(proc);
+        let adapter = StereoBlockAdapter::new(proc, 2);
         assert_eq!(adapter.latency_samples(), BLOCK);
     }
 
@@ -108,7 +56,7 @@ mod tests {
         // No IR + dry 0 dB + wet disabled → the only effect is a block delay.
         let params = ReverbParams::default();
         let (_c, proc) = ReverbController::new(BLOCK, SR, &params);
-        let mut adapter = StereoBlockAdapter::new(proc);
+        let mut adapter = StereoBlockAdapter::new(proc, 2);
 
         let total = BLOCK * 3;
         let input: Vec<f32> = (0..total).map(|i| (i + 1) as f32).collect();
@@ -120,7 +68,7 @@ mod tests {
             let end = start + chunk;
             {
                 let mut chans: [&mut [f32]; 2] = [&mut work_l[start..end], &mut work_r[start..end]];
-                adapter.process_buffer(&mut chans);
+                adapter.process_buffer(&mut chans, &());
             }
             start = end;
         }
@@ -155,7 +103,7 @@ mod tests {
                 )
                 .unwrap();
             controller.activate(0);
-            let mut adapter = StereoBlockAdapter::new(proc);
+            let mut adapter = StereoBlockAdapter::new(proc, 2);
             let (mut work_l, mut work_r) = (in_l.clone(), in_r.clone());
             let mut start = 0;
             for &chunk in chunks.iter().cycle() {
@@ -164,7 +112,7 @@ mod tests {
                 }
                 let end = (start + chunk).min(total);
                 let mut chans: [&mut [f32]; 2] = [&mut work_l[start..end], &mut work_r[start..end]];
-                adapter.process_buffer(&mut chans);
+                adapter.process_buffer(&mut chans, &());
                 start = end;
             }
             (work_l, work_r)
