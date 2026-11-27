@@ -121,6 +121,28 @@ pub fn flush_to_zero(x: f32) -> f32 {
     if x.is_subnormal() { 0.0 } else { x }
 }
 
+/// Replaces `NaN` and `±Inf` with `0.0`; passes all finite values through
+/// unchanged.
+///
+/// A single non-finite sample is contagious in convolution: once it enters
+/// an FFT frame every bin becomes `NaN`, and a frequency-domain delay line
+/// then replays that spectrum for the whole IR length.  Flushing it at the
+/// engine boundary costs one compare per sample and turns a host-side glitch
+/// (faulty upstream plugin, extreme automation) into a one-sample dropout.
+///
+/// # Example
+///
+/// ```rust
+/// # use rt_fft_convolver::flush_non_finite;
+/// assert_eq!(flush_non_finite(f32::NAN), 0.0);
+/// assert_eq!(flush_non_finite(f32::INFINITY), 0.0);
+/// assert_eq!(flush_non_finite(0.5), 0.5);
+/// ```
+#[inline(always)]
+pub fn flush_non_finite(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
 /// RAII guard that enables FTZ (+ DAZ on x86) for the **current thread**.
 ///
 /// The previous FPU control state is saved on construction and restored on
@@ -238,6 +260,32 @@ mod tests {
         FPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // ── flush_non_finite ──────────────────────────────────────────────────────
+
+    /// `NaN`, `+Inf` and `-Inf` are all replaced by exactly `0.0`.
+    #[test]
+    fn non_finite_values_are_flushed() {
+        for &v in &[f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(flush_non_finite(v), 0.0, "{v} was not flushed");
+        }
+    }
+
+    /// Finite values — including subnormals and extremes — pass through.
+    #[test]
+    fn finite_values_pass_through_flush_non_finite() {
+        for &v in &[
+            0.0_f32,
+            -1.0,
+            0.5,
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+        ] {
+            assert_eq!(flush_non_finite(v).to_bits(), v.to_bits(), "{v} changed");
+        }
     }
 
     // ── flush_to_zero ─────────────────────────────────────────────────────────

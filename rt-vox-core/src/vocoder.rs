@@ -396,6 +396,23 @@ mod tests {
         assert!(diff > 1e-3, "formant shift had no audible effect: {diff}");
     }
 
+    /// A non-finite sample on either input used to
+    /// make the IFFT panic (→ host abort in release).  `FftHandler::forward`
+    /// now flushes it, so no output sample may be non-finite.
+    #[test]
+    fn non_finite_input_does_not_panic() {
+        let mut voc = Vocoder::new(FRAME, 16, SAMPLE_RATE, 5.0, 50.0, MAX_BLOCK);
+        let mut carrier = make_sawtooth(110.0, SAMPLE_RATE, 8 * FRAME);
+        let mut modulator = make_sawtooth(220.0, SAMPLE_RATE, 8 * FRAME);
+        modulator[FRAME] = f32::NAN;
+        carrier[2 * FRAME] = f32::INFINITY;
+        let out = run(&mut voc, &modulator, &carrier);
+        assert!(
+            out.iter().all(|sample| sample.is_finite()),
+            "non-finite input leaked into the output"
+        );
+    }
+
     #[test]
     fn reset_returns_to_silence() {
         let mut voc = Vocoder::new(FRAME, 16, SAMPLE_RATE, 5.0, 50.0, MAX_BLOCK);

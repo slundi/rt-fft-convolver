@@ -582,6 +582,28 @@ mod tests {
         );
     }
 
+    /// A non-finite input sample used to reach
+    /// `FftHandler::inverse` and panic (→ host abort in release).  The engine
+    /// must survive it, and once the bad sample has left the dry delay the
+    /// output must be finite again.
+    #[test]
+    fn non_finite_input_does_not_panic() {
+        let mut eng = engine(512, 64);
+        let params = SpectralParams::default();
+        let mut out = vec![0.0f32; 64];
+        let mut block = vec![0.3f32; 64];
+        block[5] = f32::NAN;
+        block[40] = f32::INFINITY;
+        eng.process_block(&block, &mut out, &params);
+
+        let clean = vec![0.3f32; 64];
+        let flush_blocks = eng.latency_samples().div_ceil(64) + 1;
+        for _ in 0..flush_blocks {
+            eng.process_block(&clean, &mut out, &params);
+        }
+        assert!(out.iter().all(|x| x.is_finite()), "output still non-finite");
+    }
+
     /// Reset restores the primed dry-delay occupancy (latency unchanged) and
     /// produces no NaNs afterwards.
     #[test]

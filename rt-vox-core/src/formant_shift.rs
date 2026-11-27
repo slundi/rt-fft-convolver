@@ -291,6 +291,24 @@ mod tests {
         );
     }
 
+    /// A non-finite input sample used to turn every frame that
+    /// overlapped it into `NaN` (and, in sibling engines, to panic the
+    /// IFFT).  `FftHandler::forward` now flushes it, so no output sample
+    /// may be non-finite.
+    #[test]
+    fn non_finite_input_never_reaches_output() {
+        let mut shifter = FormantShifter::new(FRAME, SAMPLE_RATE, MAX_BLOCK);
+        shifter.set_shift_semitones(5.0);
+        let mut input = make_sawtooth(220.0, SAMPLE_RATE, 8 * FRAME);
+        input[FRAME] = f32::NAN;
+        input[FRAME + 1] = f32::INFINITY;
+        let out = run(&mut shifter, &input);
+        assert!(
+            out.iter().all(|sample| sample.is_finite()),
+            "non-finite input leaked into the output"
+        );
+    }
+
     #[test]
     fn reset_returns_to_silence() {
         let mut shifter = FormantShifter::new(FRAME, SAMPLE_RATE, MAX_BLOCK);

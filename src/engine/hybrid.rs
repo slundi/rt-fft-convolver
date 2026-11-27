@@ -513,4 +513,32 @@ mod tests {
             assert!(value < 99.0, "sentinel not overwritten (sample = {value})");
         }
     }
+
+    // ── Non-finite input─────────────────────────────────────────
+
+    /// Regression: one `NaN` in a block used to make the
+    /// tail's IFFT panic (→ host abort under `panic = "abort"`).  Now the
+    /// sample is treated as silence in both head and tail, so the output
+    /// is finite and identical to processing the zero-substituted input.
+    #[test]
+    fn nan_input_does_not_panic_and_matches_zeroed_input() {
+        let block_size = 64;
+        let ir = [0.5f32; 300]; // head + 4 tail partitions
+        let mut dirty_blocks = vec![vec![0.25f32; block_size]; 8];
+        let mut clean_blocks = dirty_blocks.clone();
+        dirty_blocks[1][17] = f32::NAN;
+        dirty_blocks[3][0] = f32::INFINITY;
+        dirty_blocks[3][63] = f32::NEG_INFINITY;
+        clean_blocks[1][17] = 0.0;
+        clean_blocks[3][0] = 0.0;
+        clean_blocks[3][63] = 0.0;
+
+        let dirty_refs: Vec<&[f32]> = dirty_blocks.iter().map(Vec::as_slice).collect();
+        let clean_refs: Vec<&[f32]> = clean_blocks.iter().map(Vec::as_slice).collect();
+        let got = run_blocks(&ir, block_size, &dirty_refs);
+        let expected = run_blocks(&ir, block_size, &clean_refs);
+
+        assert!(got.iter().all(|sample| sample.is_finite()));
+        assert_close("nan-input", &got, &expected, EPSILON);
+    }
 }

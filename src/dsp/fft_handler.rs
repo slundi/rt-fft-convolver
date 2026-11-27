@@ -1,6 +1,8 @@
 use realfft::num_complex::Complex;
-use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+use realfft::{ComplexToReal, FftError, RealFftPlanner, RealToComplex};
 use std::sync::Arc;
+
+use crate::utils::denormals::flush_non_finite;
 
 /// Wrapper around `realfft` for forward (real→complex) and inverse
 /// (complex→real) FFTs.
@@ -87,8 +89,13 @@ impl FftHandler {
     /// `input.len()` must equal [`Self::size`] and `output.len()` must
     /// equal [`Self::spectrum_size`].
     ///
+    /// Non-finite input samples (`NaN`, `±Inf`) are flushed to `0.0`: one
+    /// such sample would otherwise turn every bin `NaN` and poison any
+    /// delay line or overlap-add state fed from this spectrum.
+    ///
     /// # Real-time safety
-    /// No heap allocation.  Safe to call from the audio render thread.
+    /// No heap allocation and no panic.  Safe to call from the audio render
+    /// thread.
     pub fn forward(&mut self, input: &[f32], output: &mut [Complex<f32>]) {
         debug_assert_eq!(input.len(), self.size(), "forward: input length mismatch");
         debug_assert_eq!(
@@ -98,12 +105,23 @@ impl FftHandler {
         );
 
         // realfft treats the input buffer as scratch — copy the caller's
-        // slice into our own so their data isn't clobbered.
-        self.fwd_input_buf.copy_from_slice(input);
+        // slice into our own so their data isn't clobbered, sanitising it
+        // on the way.
+        for (dst, &src) in self.fwd_input_buf.iter_mut().zip(input) {
+            *dst = flush_non_finite(src);
+        }
 
-        self.fft
+        // The only error realfft can report here is a length mismatch,
+        // which construction rules out.  Release builds use
+        // `panic = "abort"`, so a panic would kill the host: fall back to
+        // a silent spectrum instead.
+        if self
+            .fft
             .process_with_scratch(&mut self.fwd_input_buf, output, &mut self.scratch)
-            .expect("realfft forward: buffer lengths pre-asserted above");
+            .is_err()
+        {
+            output.fill(Complex::default());
+        }
     }
 
     /// Inverse complex-to-real FFT.
@@ -118,8 +136,13 @@ impl FftHandler {
     /// `input.len()` must equal [`Self::spectrum_size`] and
     /// `output.len()` must equal [`Self::size`].
     ///
+    /// The imaginary parts of the DC and Nyquist bins are ignored (a real
+    /// signal has none), and non-finite output samples are flushed to
+    /// `0.0` so a `NaN` gain upstream cannot leak into overlap-add state.
+    ///
     /// # Real-time safety
-    /// No heap allocation.  Safe to call from the audio render thread.
+    /// No heap allocation and no panic.  Safe to call from the audio render
+    /// thread.
     pub fn inverse(&mut self, input: &mut [Complex<f32>], output: &mut [f32]) {
         let n = self.size();
         debug_assert_eq!(
@@ -129,14 +152,28 @@ impl FftHandler {
         );
         debug_assert_eq!(output.len(), n, "inverse: output length mismatch");
 
-        self.ifft
+        match self
+            .ifft
             .process_with_scratch(input, output, &mut self.scratch)
-            .expect("realfft inverse: buffer lengths pre-asserted above");
+        {
+            // `InputValues` means the DC or Nyquist bin had a non-zero
+            // imaginary part — `NaN != 0.0`, so any NaN there trips it.
+            // realfft has already zeroed those parts and computed the
+            // transform, so the output is as valid as the input allows.
+            Ok(()) | Err(FftError::InputValues(..)) => {}
+            // Buffer-length errors are ruled out by construction; should
+            // one ever occur, output silence rather than panic (release
+            // builds abort the host on panic).
+            Err(_) => {
+                output.fill(0.0);
+                return;
+            }
+        }
 
         // Normalise by 1/N (rustfft/realfft both leave the IDFT un-scaled).
         let norm = (n as f32).recip();
         for sample in output.iter_mut() {
-            *sample *= norm;
+            *sample = flush_non_finite(*sample * norm);
         }
     }
 }
@@ -282,5 +319,84 @@ mod tests {
         handler.forward(&input, &mut spectrum);
 
         assert_eq!(input, snapshot, "forward must not mutate caller input");
+    }
+
+    /// Regression: a NaN in the DC/Nyquist imaginary part made
+    /// realfft return `InputValues`, which `inverse` used to `expect` —
+    /// aborting the host in release builds.  It must now return silence.
+    #[test]
+    fn inverse_with_nan_spectrum_does_not_panic_and_is_finite() {
+        let n = 16;
+        let mut handler = FftHandler::new(n);
+        let mut spectrum = vec![Complex::new(f32::NAN, f32::NAN); handler.spectrum_size()];
+        let mut output = vec![1.0f32; n];
+
+        handler.inverse(&mut spectrum, &mut output);
+
+        assert!(
+            output.iter().all(|&sample| sample == 0.0),
+            "NaN spectrum must yield silence, got {output:?}"
+        );
+    }
+
+    /// `Inf` in an interior bin also flushes the frame instead of leaking.
+    #[test]
+    fn inverse_with_infinite_bin_is_finite() {
+        let n = 16;
+        let mut handler = FftHandler::new(n);
+        let mut spectrum = vec![Complex::default(); handler.spectrum_size()];
+        spectrum[3] = Complex::new(f32::INFINITY, 0.0);
+        let mut output = vec![0.0f32; n];
+
+        handler.inverse(&mut spectrum, &mut output);
+
+        assert!(output.iter().all(|sample| sample.is_finite()));
+    }
+
+    /// A finite but non-zero imaginary part on DC/Nyquist is ignored — the
+    /// result matches the same spectrum with those parts zeroed.
+    #[test]
+    fn inverse_ignores_dc_and_nyquist_imaginary_parts() {
+        let n = 32;
+        let mut handler = FftHandler::new(n);
+        let signal: Vec<f32> = (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
+        let mut clean = vec![Complex::default(); handler.spectrum_size()];
+        handler.forward(&signal, &mut clean);
+
+        let mut dirty = clean.clone();
+        dirty[0].im = 0.75;
+        dirty[n / 2].im = -2.0;
+
+        let mut expected = vec![0.0f32; n];
+        let mut actual = vec![0.0f32; n];
+        handler.inverse(&mut clean, &mut expected);
+        handler.inverse(&mut dirty, &mut actual);
+
+        for (exp, act) in expected.iter().zip(&actual) {
+            assert!((exp - act).abs() < EPSILON, "{exp} != {act}");
+        }
+    }
+
+    /// Non-finite input samples are treated as zero by `forward`, so the
+    /// spectrum stays finite and equals that of the zero-substituted signal.
+    #[test]
+    fn forward_flushes_non_finite_input() {
+        let n = 16;
+        let mut handler = FftHandler::new(n);
+        let mut dirty: Vec<f32> = (0..n).map(|i| i as f32 * 0.1).collect();
+        let mut clean = dirty.clone();
+        dirty[2] = f32::NAN;
+        dirty[7] = f32::INFINITY;
+        dirty[11] = f32::NEG_INFINITY;
+        clean[2] = 0.0;
+        clean[7] = 0.0;
+        clean[11] = 0.0;
+
+        let mut dirty_spec = vec![Complex::default(); handler.spectrum_size()];
+        let mut clean_spec = vec![Complex::default(); handler.spectrum_size()];
+        handler.forward(&dirty, &mut dirty_spec);
+        handler.forward(&clean, &mut clean_spec);
+
+        assert_eq!(dirty_spec, clean_spec);
     }
 }

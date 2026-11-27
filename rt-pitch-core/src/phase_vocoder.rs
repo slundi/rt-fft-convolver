@@ -498,6 +498,25 @@ mod tests {
         assert!(output.iter().all(|s| s.is_finite()));
     }
 
+    /// A non-finite input sample used to make the
+    /// IFFT panic (→ host abort in release) or poison the phase
+    /// accumulators.  `FftHandler::forward` now flushes it, so no output
+    /// sample may be non-finite.
+    #[test]
+    fn non_finite_input_does_not_panic() {
+        let mut pv = PhaseVocoder::new(512, 256, WindowKind::Hann);
+        pv.set_ratio(1.5);
+        let mut input = make_sine(440.0, 48_000.0, 8192);
+        input[1000] = f32::NAN;
+        input[1001] = f32::INFINITY;
+        input[1002] = f32::NEG_INFINITY;
+        let output = run(&mut pv, &input, 128);
+        assert!(
+            output.iter().all(|sample| sample.is_finite()),
+            "non-finite input leaked into the output"
+        );
+    }
+
     /// Silence in → silence out, no denormal blow-up.
     #[test]
     fn silence_stays_silent() {

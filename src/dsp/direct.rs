@@ -1,3 +1,5 @@
+use crate::utils::denormals::flush_non_finite;
+
 /// Time-domain direct convolver for the **head** partition of an Impulse Response.
 ///
 /// # Why direct convolution for the head?
@@ -158,9 +160,11 @@ impl DirectConvolver {
 
             // --- Write new sample to both halves of the doubled buffer ---
             // Mirroring makes the window contiguous even when it straddles
-            // the head_len boundary.
-            self.history[self.write_pos] = *x;
-            self.history[self.write_pos + head_len] = *x;
+            // the head_len boundary.  Non-finite samples are flushed so a
+            // single host NaN cannot poison `head_len` outputs.
+            let sample = flush_non_finite(*x);
+            self.history[self.write_pos] = sample;
+            self.history[self.write_pos + head_len] = sample;
 
             // --- Dot product: h ⊙ window (newest → oldest) ---
             // write_pos < head_len, so write_pos + head_len ≤ 2*head_len,
@@ -298,6 +302,24 @@ mod tests {
         let expected = convolve_block(&ir, &input);
         for (e, y) in expected.iter().zip(after_reset.iter()) {
             assert!((e - y).abs() < EPSILON, "expected {e}, got {y}");
+        }
+    }
+
+    /// A non-finite input sample is treated as silence: it must not poison
+    /// the history for the next `head_len` outputs.
+    #[test]
+    fn non_finite_input_is_flushed_from_history() {
+        let ir = [0.5f32, 0.25, 0.125];
+        let mut conv = DirectConvolver::new(&ir);
+
+        let input = [1.0f32, f32::NAN, 2.0, f32::INFINITY, 3.0, 0.0, 0.0];
+        let mut output = [0.0f32; 7];
+        conv.process(&input, &mut output);
+
+        let sanitised = [1.0f32, 0.0, 2.0, 0.0, 3.0, 0.0, 0.0];
+        let expected = convolve_block(&ir, &sanitised);
+        for (exp, got) in expected.iter().zip(output.iter()) {
+            assert!((exp - got).abs() < EPSILON, "expected {exp}, got {got}");
         }
     }
 
