@@ -44,7 +44,10 @@ use rt_fft_convolver::{HybridConvolver, UniformPartitionEngine};
 /// A single-channel convolver `SlotCrossfader` can blend.
 ///
 /// Implementors render one block, **overwriting** `output` with their response
-/// to `input` (both slices are `block_size` long).
+/// to `input`.  Both slices have the same length, at most `block_size`;
+/// [`SlotCrossfader::process`] passes the caller's length straight through.
+/// Engines that can only run whole blocks (`UniformPartitionEngine`) must be
+/// driven with exactly `block_size` samples.
 pub trait MonoConvolver {
     /// Render one block, overwriting `output` with the convolution of `input`.
     fn process_block(&mut self, input: &[f32], output: &mut [f32]);
@@ -54,11 +57,12 @@ pub trait MonoConvolver {
     fn block_size(&self) -> usize;
 }
 
-// `HybridConvolver::process` already overwrites its output — a direct wrap.
+// `HybridConvolver::process_any` overwrites its output and accepts any length
+// with zero latency — so the cab can render host-sized blocks directly.
 impl MonoConvolver for HybridConvolver {
     #[inline]
     fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
-        self.process(input, output);
+        self.process_any(input, output);
     }
     #[inline]
     fn reset(&mut self) {
@@ -219,30 +223,34 @@ impl<T: MonoConvolver> SlotCrossfader<T> {
 
     /// Render one block into `output` (overwriting it).
     ///
-    /// When idle, only `front` runs.  During a fade both engines run and their
-    /// outputs are blended with the equal-power envelope.
+    /// `input` and `output` share a length of at most [`Self::block_size`]
+    /// (passed through to the engines — see [`MonoConvolver`]).  When idle,
+    /// only `front` runs.  During a fade both engines run and their outputs
+    /// are blended with the equal-power envelope.
     ///
     /// **Real-time safe** — no allocation.
     pub fn process(&mut self, input: &[f32], output: &mut [f32]) {
-        debug_assert_eq!(input.len(), self.block_size, "input length mismatch");
-        debug_assert_eq!(output.len(), self.block_size, "output length mismatch");
+        debug_assert_eq!(input.len(), output.len(), "input/output length mismatch");
+        debug_assert!(output.len() <= self.block_size, "block exceeds block_size");
+        let n = output.len().min(self.block_size);
 
         // Fast path: no fade — render the audible engine straight to output.
         let Some(fade) = self.fade.as_mut() else {
-            self.front.process_block(input, output);
+            self.front.process_block(&input[..n], &mut output[..n]);
             return;
         };
 
         // Fade active: render both engines into scratch, then blend.  `back`
         // is guaranteed `Some` here (set together with `fade` in start_fade).
-        self.front.process_block(input, &mut self.front_buf);
+        self.front
+            .process_block(&input[..n], &mut self.front_buf[..n]);
         let back = self
             .back
             .as_mut()
             .expect("fade active without a back convolver");
-        back.process_block(input, &mut self.back_buf);
+        back.process_block(&input[..n], &mut self.back_buf[..n]);
 
-        let n = output.len();
+        let output = &mut output[..n];
         // Samples covered by the blend before the fade completes this block.
         let blended = fade.remaining.min(n);
 
@@ -418,6 +426,35 @@ mod tests {
         // Steady state afterwards: the incoming IR is now the front.
         xf.process(&vec![0.0; block], &mut out);
         assert_eq!(out, vec![5.0; block]);
+    }
+
+    /// Host blocks shorter than `block_size` (and of varying length) advance
+    /// the fade per sample: the result equals rendering full blocks.
+    #[test]
+    fn fade_over_short_blocks_matches_full_blocks() {
+        let block = 8;
+        let duration = 20;
+        let render = |lengths: &[usize]| -> Vec<f32> {
+            let mut xf = SlotCrossfader::new(ConstConvolver::new(1.0, block));
+            xf.start_fade(ConstConvolver::new(5.0, block), duration);
+            let mut collected = Vec::new();
+            for &len in lengths {
+                let mut out = vec![0.0; len];
+                xf.process(&vec![0.0; len], &mut out);
+                collected.extend_from_slice(&out);
+            }
+            collected
+        };
+
+        let full = render(&[8, 8, 8, 8]);
+        let short = render(&[3, 5, 1, 7, 8, 2, 6]);
+        assert_eq!(short.len(), full.len());
+        for (index, (got, want)) in short.iter().zip(&full).enumerate() {
+            assert!(
+                (got - want).abs() < EPSILON,
+                "sample {index}: {got} != {want}"
+            );
+        }
     }
 
     #[test]

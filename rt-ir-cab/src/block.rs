@@ -1,34 +1,33 @@
-//! [`StereoBlockAdapter`] — bridges a host's variable-length buffers to the
-//! fixed block size the convolvers require.
+//! [`StereoBlockAdapter`] — bridges a host's variable-length, in-place
+//! buffers to the [`CabProcessor`] with **zero latency**.
 //!
-//! [`HybridConvolver`](rt_fft_convolver::HybridConvolver) processes exactly
-//! `block_size` samples per call, but audio hosts hand out buffers of any
-//! length (and the length can change block to block).  This adapter buffers
-//! input until a full block is available, runs [`CabProcessor::process`], and
-//! drains the result — introducing a constant latency of `block_size` samples,
-//! which the plugin reports to the host.
+//! Hosts hand out buffers of any length (and the length can change block to
+//! block).  [`CabProcessor::process`] accepts any length up to its
+//! `block_size` — its [`HybridConvolver`](rt_fft_convolver::HybridConvolver)s
+//! split the samples at partition boundaries internally — so the adapter only
+//! has to cut long host buffers into `≤ block_size` chunks.  Nothing is
+//! buffered, so no latency is added: the direct head of the convolver answers
+//! within the same sample.
 //!
-//! Output is always stereo (the cab's fixed I/O); input may be mono or stereo.
-//! All buffers are pre-allocated, so [`process_buffer`] never allocates.
+//! Host buffers are in place (input aliased with output), so each chunk's
+//! input is copied to scratch before the processor overwrites the channel.
+//! Output is always stereo (the cab's fixed I/O); input may be mono or
+//! stereo.  All scratch is pre-allocated, so [`process_buffer`] never
+//! allocates.
 //!
 //! [`process_buffer`]: StereoBlockAdapter::process_buffer
 
 use crate::engine::CabProcessor;
 
-/// Fixed-block adapter around a stereo [`CabProcessor`].
+/// Zero-latency, in-place adapter around a stereo [`CabProcessor`].
 pub struct StereoBlockAdapter {
     proc: CabProcessor,
     block_size: usize,
     stereo_in: bool,
 
-    // One block of pending input being filled (left + right).
+    // Copy of the current chunk's input (left + right), `block_size` long.
     in_l: Vec<f32>,
     in_r: Vec<f32>,
-    // The most recently processed block being drained (left + right).
-    out_l: Vec<f32>,
-    out_r: Vec<f32>,
-    // Write/read cursor shared by fill and drain, in `0..block_size`.
-    pos: usize,
 }
 
 impl StereoBlockAdapter {
@@ -45,18 +44,13 @@ impl StereoBlockAdapter {
             stereo_in,
             in_l: vec![0.0; block_size],
             in_r: vec![0.0; block_size],
-            // Primed with silence → the first `block_size` outputs are the
-            // reported latency.
-            out_l: vec![0.0; block_size],
-            out_r: vec![0.0; block_size],
-            pos: 0,
         }
     }
 
-    /// Latency the adapter introduces, in samples (equal to the block size).
+    /// Latency the adapter introduces, in samples: always `0`.
     #[inline]
     pub fn latency_samples(&self) -> usize {
-        self.block_size
+        0
     }
 
     /// Borrow the wrapped processor (e.g. to apply parameter updates).
@@ -68,57 +62,51 @@ impl StereoBlockAdapter {
     /// Process a host buffer **in place**, one channel slice per element.
     ///
     /// `channels[0]` is the left channel and `channels[1]` (if present) the
-    /// right; each is read as input and overwritten with the (block-delayed)
-    /// output.  Extra channels are ignored.  Accepts any length — this is fed
-    /// directly from `nih_plug::buffer::Buffer::as_slice`.
+    /// right; each is read as input and overwritten with the output of the
+    /// same samples.  Extra channels are ignored.  Accepts any length — this
+    /// is fed directly from `nih_plug::buffer::Buffer::as_slice`.
     ///
     /// **Real-time safe** — no allocation.
     pub fn process_buffer(&mut self, channels: &mut [&mut [f32]]) {
-        if channels.is_empty() {
-            return;
-        }
         let len = channels.iter().map(|c| c.len()).min().unwrap_or(0);
-        let has_right = channels.len() >= 2;
+        let Some((left, rest)) = channels.split_first_mut() else {
+            return;
+        };
+        let mut right = rest.first_mut();
 
-        // Index-based: each iteration touches two host channels *and* the
-        // internal fill/drain cursor, which an iterator zip would not clarify.
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..len {
-            // Read the input sample(s) *before* overwriting, so an in-place
-            // host buffer (input aliased with output) stays correct.
-            let li = channels[0][i];
-            let ri = if self.stereo_in && has_right {
-                channels[1][i]
-            } else {
-                li
-            };
+        let mut start = 0;
+        while start < len {
+            let end = (start + self.block_size).min(len);
+            let take = end - start;
 
-            // Drain the previously-processed block into the host buffer.
-            channels[0][i] = self.out_l[self.pos];
-            if has_right {
-                channels[1][i] = self.out_r[self.pos];
+            // Snapshot the input before the processor overwrites the
+            // (aliased) host channels.
+            self.in_l[..take].copy_from_slice(&left[start..end]);
+            let stereo = self.stereo_in && right.is_some();
+            if stereo && let Some(right) = right.as_deref() {
+                self.in_r[..take].copy_from_slice(&right[start..end]);
             }
 
-            // Stage the input for the block currently being assembled.
-            self.in_l[self.pos] = li;
-            self.in_r[self.pos] = ri;
-
-            self.pos += 1;
-            if self.pos == self.block_size {
-                // Full block staged: convolve it into the drain buffers.  `proc`
-                // and the four scratch vecs are distinct fields, so these
-                // simultaneous borrows are allowed and allocation-free.
-                if self.stereo_in {
-                    let ins: [&[f32]; 2] = [&self.in_l, &self.in_r];
-                    let mut outs: [&mut [f32]; 2] = [&mut self.out_l, &mut self.out_r];
-                    self.proc.process(&ins, &mut outs);
-                } else {
-                    let ins: [&[f32]; 1] = [&self.in_l];
-                    let mut outs: [&mut [f32]; 2] = [&mut self.out_l, &mut self.out_r];
+            let left_out = &mut left[start..end];
+            match right.as_deref_mut() {
+                Some(right) => {
+                    let mut outs: [&mut [f32]; 2] = [left_out, &mut right[start..end]];
+                    if stereo {
+                        let ins: [&[f32]; 2] = [&self.in_l[..take], &self.in_r[..take]];
+                        self.proc.process(&ins, &mut outs);
+                    } else {
+                        let ins: [&[f32]; 1] = [&self.in_l[..take]];
+                        self.proc.process(&ins, &mut outs);
+                    }
+                }
+                // Mono host buffer: render the left output only.
+                None => {
+                    let ins: [&[f32]; 1] = [&self.in_l[..take]];
+                    let mut outs: [&mut [f32]; 1] = [left_out];
                     self.proc.process(&ins, &mut outs);
                 }
-                self.pos = 0;
             }
+            start = end;
         }
     }
 }
@@ -128,55 +116,85 @@ mod tests {
     use super::*;
     use crate::engine::CabController;
     use crate::params::CabParams;
+    use rt_ir_plugin_core::PreparedIr;
 
     const BLOCK: usize = 16;
     const SR: u32 = 48_000;
 
-    #[test]
-    fn reports_block_size_latency() {
-        let params = CabParams::default();
-        let (_c, proc) = CabController::new(BLOCK, SR, 2, &params);
-        let adapter = StereoBlockAdapter::new(proc, false);
-        assert_eq!(adapter.latency_samples(), BLOCK);
+    /// Feed `input` (mono-in) through the adapter in place, cut into host
+    /// buffers of the given lengths; returns the `(left, right)` outputs.
+    fn run(
+        adapter: &mut StereoBlockAdapter,
+        input: &[f32],
+        chunks: &[usize],
+    ) -> (Vec<f32>, Vec<f32>) {
+        let mut work_l = input.to_vec();
+        let mut work_r = vec![0.0f32; input.len()];
+        let mut start = 0;
+        for &chunk in chunks.iter().cycle() {
+            if start == input.len() {
+                break;
+            }
+            let end = (start + chunk).min(input.len());
+            let mut chans: [&mut [f32]; 2] = [&mut work_l[start..end], &mut work_r[start..end]];
+            adapter.process_buffer(&mut chans);
+            start = end;
+        }
+        (work_l, work_r)
     }
 
     #[test]
-    fn passes_input_through_delayed_by_one_block() {
-        // No IR loaded → dry passthrough (unity), so the adapter's only effect
-        // is a `block_size` delay.  Feed a ramp and check the delay exactly,
-        // processing it in-place through odd-sized chunks to exercise
-        // arbitrary host block lengths.
+    fn reports_zero_latency() {
+        let params = CabParams::default();
+        let (_c, proc) = CabController::new(BLOCK, SR, 2, &params);
+        let adapter = StereoBlockAdapter::new(proc, false);
+        assert_eq!(adapter.latency_samples(), 0);
+    }
+
+    #[test]
+    fn dry_passthrough_is_undelayed_for_any_host_block() {
+        // No IR loaded → dry passthrough (unity): the output must equal the
+        // input sample for sample, whatever the host buffer lengths — shorter
+        // than, equal to and longer than the block size.
         let params = CabParams::default();
         let (_c, proc) = CabController::new(BLOCK, SR, 2, &params);
         let mut adapter = StereoBlockAdapter::new(proc, false);
 
-        let total = BLOCK * 3;
-        let input: Vec<f32> = (0..total).map(|i| (i + 1) as f32).collect();
-        let mut work_l = input.clone();
-        let mut work_r = vec![0.0f32; total];
+        let input: Vec<f32> = (0..BLOCK * 5).map(|i| (i + 1) as f32).collect();
+        let (left, right) = run(&mut adapter, &input, &[7, 20, 1, 16, 33]);
+        assert_eq!(left, input);
+        // Mono-in fans out to both channels identically.
+        assert_eq!(right, input);
+    }
 
-        let mut start = 0;
-        for chunk in [7usize, 20, total - 27] {
-            let end = start + chunk;
-            {
-                let mut chans: [&mut [f32]; 2] = [&mut work_l[start..end], &mut work_r[start..end]];
-                adapter.process_buffer(&mut chans);
-            }
-            start = end;
-        }
+    #[test]
+    fn convolved_impulse_starts_at_sample_zero() {
+        // Wet path with a 3-tap IR, full wet, instant switch: the response to
+        // an impulse must start at output index 0, not `block_size` samples
+        // later.  (The always-on 20 Hz / 20 kHz EQ smears it over a few
+        // samples, so check the onset and the energy concentration.)
+        let params = CabParams {
+            crossfade_ms: 0.0,
+            low_cut_hz: 20.0,
+            high_cut_hz: 20_000.0,
+            ..CabParams::default()
+        };
+        let (mut controller, proc) = CabController::new(BLOCK, SR, 2, &params);
+        let ir = vec![0.8f32, 0.4, 0.2];
+        controller
+            .load_slot(0, PreparedIr::from_channels(vec![ir], SR))
+            .unwrap();
+        controller.activate(0);
+        let mut adapter = StereoBlockAdapter::new(proc, false);
 
-        // First block_size samples are the primed silence (the latency)…
-        assert!(work_l[..BLOCK].iter().all(|&s| s == 0.0));
-        // …then the input reappears, delayed by exactly block_size.
-        for i in BLOCK..total {
-            assert!(
-                (work_l[i] - input[i - BLOCK]).abs() < 1e-6,
-                "sample {i}: {} != {}",
-                work_l[i],
-                input[i - BLOCK]
-            );
-            // Mono-in fans out to both channels identically.
-            assert_eq!(work_l[i], work_r[i]);
-        }
+        let mut input = vec![0.0f32; BLOCK * 2];
+        input[0] = 1.0;
+        let (left, _) = run(&mut adapter, &input, &[5]);
+        assert!(left[0] > 0.5, "wet head missing at sample 0: {left:?}");
+        let energy = |samples: &[f32]| samples.iter().map(|s| s * s).sum::<f32>();
+        assert!(
+            energy(&left[..4]) > 0.9 * energy(&left),
+            "response not concentrated at the onset: {left:?}"
+        );
     }
 }

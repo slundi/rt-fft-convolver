@@ -64,6 +64,31 @@
 //! exactly when the equivalent full-IR convolution would place those
 //! taps.
 //!
+//! # Host blocks of any length
+//!
+//! Hosts rarely hand out exactly `block_size` samples.  Buffering up to a
+//! full block would add `block_size` samples of latency, throwing away the
+//! point of the direct head.  [`HybridConvolver::process_any`] instead
+//! splits the host buffer at **partition boundaries**:
+//!
+//! ```text
+//! pos = write position inside the current partition (0..N)
+//!
+//! for each piece of ≤ N − pos samples:
+//!   output ← direct.process(piece)          head: any length, zero latency
+//!   output += carry[pos..pos + len]         tail scheduled for this partition
+//!   staged[pos..pos + len] ← piece          collect the partition's input
+//!   pos += len
+//!   if pos == N:                            partition complete:
+//!     carry ← tail.process(staged)          tail for the NEXT partition
+//!     pos = 0
+//! ```
+//!
+//! The arithmetic is identical to the fixed-block path, only regrouped, so
+//! the output is the same sample for sample.  The cost is bursty CPU when
+//! host blocks are shorter than `N`: the whole tail FFT runs on the call
+//! that completes a partition.
+//!
 //! [`DirectConvolver`]: crate::dsp::direct::DirectConvolver
 //! [`UniformPartitionEngine`]: crate::engine::partition::UniformPartitionEngine
 
@@ -96,9 +121,16 @@ pub struct HybridConvolver {
     /// block-aligned.
     block_size: usize,
 
-    /// Previous call's tail output, added to the current call's output
-    /// before the tail engine is re-run.  Length = `block_size`.
+    /// Tail output scheduled for the current partition (computed when the
+    /// previous partition completed).  Length = `block_size`.
     carry: Vec<f32>,
+
+    /// Input of the partition being assembled, fed to the tail engine once
+    /// full.  Length = `block_size`.
+    staged: Vec<f32>,
+
+    /// Samples of the current partition already processed (`0..block_size`).
+    pos: usize,
 }
 
 impl HybridConvolver {
@@ -128,6 +160,8 @@ impl HybridConvolver {
             tail: UniformPartitionEngine::new(tail_ir, block_size),
             block_size,
             carry: vec![0.0f32; block_size],
+            staged: vec![0.0f32; block_size],
+            pos: 0,
         }
     }
 
@@ -156,6 +190,8 @@ impl HybridConvolver {
         self.direct.reset();
         self.tail.reset();
         self.carry.fill(0.0);
+        self.staged.fill(0.0);
+        self.pos = 0;
     }
 
     /// Replace the IR and reset all internal state.
@@ -167,6 +203,8 @@ impl HybridConvolver {
         self.direct.load_ir(head_ir);
         self.tail.load_ir(tail_ir);
         self.carry.fill(0.0);
+        self.staged.fill(0.0);
+        self.pos = 0;
     }
 
     /// Convolve one block of `input` with the full IR, **overwriting**
@@ -186,25 +224,61 @@ impl HybridConvolver {
             self.block_size,
             "process: output length must equal block_size"
         );
+        self.process_any(input, output);
+    }
 
-        // 1. Head contribution — DirectConvolver overwrites `output`
-        //    with the head convolution of the current input block.
-        self.direct.process(input, output);
+    /// Convolve `input` of **any length** with the full IR, **overwriting**
+    /// `output` — with zero latency.
+    ///
+    /// Splits the buffer at partition boundaries (see the module docs), so
+    /// calls may use different lengths, including lengths longer than
+    /// [`Self::block_size`] or as short as one sample.  The output is
+    /// identical to feeding the same samples through [`Self::process`] in
+    /// full blocks.
+    ///
+    /// `input` and `output` must have the same length.
+    ///
+    /// **Real-time safe** — no allocation.
+    pub fn process_any(&mut self, input: &[f32], output: &mut [f32]) {
+        debug_assert_eq!(
+            input.len(),
+            output.len(),
+            "process_any: input and output must have the same length"
+        );
+        let len = input.len().min(output.len());
 
-        // 2. Add the tail contribution scheduled for THIS block — it was
-        //    computed on the previous call and stashed in `carry`.
-        for (out, &c) in output.iter_mut().zip(self.carry.iter()) {
-            *out += c;
+        let mut offset = 0;
+        while offset < len {
+            // Never let a piece straddle a partition boundary: the tail must
+            // run exactly when a partition completes.
+            let take = (self.block_size - self.pos).min(len - offset);
+            let piece = &input[offset..offset + take];
+            let out = &mut output[offset..offset + take];
+            let span = self.pos..self.pos + take;
+
+            // 1. Head — DirectConvolver overwrites `out`, any length.
+            self.direct.process(piece, out);
+
+            // 2. Tail scheduled for these positions of the current
+            //    partition (computed when the previous one completed).
+            for (sample, &tail) in out.iter_mut().zip(&self.carry[span.clone()]) {
+                *sample += tail;
+            }
+
+            // 3. Stage the input; once the partition is full, compute the
+            //    tail for the NEXT partition.  `carry` can be overwritten:
+            //    step 2 has consumed all of it by now.
+            //    `UniformPartitionEngine::process` accumulates, hence the
+            //    fill.
+            self.staged[span].copy_from_slice(piece);
+            self.pos += take;
+            offset += take;
+            if self.pos == self.block_size {
+                self.carry.fill(0.0);
+                self.tail.process(&self.staged, &mut self.carry);
+                self.pos = 0;
+            }
         }
-
-        // 3. Compute the tail contribution scheduled for the NEXT call
-        //    and stash it back into `carry`.  We can reuse the buffer
-        //    because step 2 has already consumed its previous contents.
-        //    `UniformPartitionEngine::process` accumulates into its
-        //    output — zero the carry buffer first so it holds only the
-        //    current block's contribution.
-        self.carry.fill(0.0);
-        self.tail.process(input, &mut self.carry);
     }
 }
 
@@ -512,6 +586,92 @@ mod tests {
         for &value in &out {
             assert!(value < 99.0, "sentinel not overwritten (sample = {value})");
         }
+    }
+
+    // ── Arbitrary host block sizes ───────────────────────────────────────────
+
+    /// Feed `input` through `process_any` in pieces of the given lengths
+    /// (cycled until the input is exhausted).
+    fn run_chunked(ir: &[f32], block_size: usize, input: &[f32], chunks: &[usize]) -> Vec<f32> {
+        let mut conv = HybridConvolver::new(ir, block_size);
+        let mut out = vec![0.0f32; input.len()];
+        let mut offset = 0;
+        for &chunk in chunks.iter().cycle() {
+            if offset == input.len() {
+                break;
+            }
+            let end = (offset + chunk).min(input.len());
+            conv.process_any(&input[offset..end], &mut out[offset..end]);
+            offset = end;
+        }
+        out
+    }
+
+    /// Odd host block sizes — shorter, longer, and straddling partition
+    /// boundaries, down to single samples — still give the exact full-IR
+    /// convolution with **zero latency**.
+    #[test]
+    fn process_any_with_odd_host_blocks_matches_naive() {
+        let block_size = 16;
+        let ir: Vec<f32> = (0..75)
+            .map(|k| 0.9f32.powi(k) * if k % 3 == 0 { -1.0 } else { 1.0 })
+            .collect();
+        let input: Vec<f32> = (0..300)
+            .map(|n| ((n * 7 + 3) % 11) as f32 * 0.1 - 0.5)
+            .collect();
+        let expected = naive(&ir, &input);
+
+        for chunks in [&[1usize][..], &[5, 11, 3], &[16], &[40, 7], &[300]] {
+            let got = run_chunked(&ir, block_size, &input, chunks);
+            assert_close(&format!("chunks {chunks:?}"), &got, &expected, EPSILON);
+        }
+    }
+
+    /// A unit impulse appears at output sample 0 of the very first call, even
+    /// for a one-sample host block: no buffering latency.
+    #[test]
+    fn process_any_has_zero_latency_for_tiny_blocks() {
+        let mut conv = HybridConvolver::new(&[0.5f32, 0.25], 64);
+        let mut out = [0.0f32; 1];
+        conv.process_any(&[1.0], &mut out);
+        assert_eq!(out[0], 0.5);
+        conv.process_any(&[0.0], &mut out);
+        assert_eq!(out[0], 0.25);
+    }
+
+    /// Chunked processing is the same arithmetic regrouped: bit-identical to
+    /// full-block `process`.
+    #[test]
+    fn process_any_is_bit_identical_to_full_blocks() {
+        let block_size = 32;
+        let ir: Vec<f32> = (0..200)
+            .map(|k| ((k * 13) % 17) as f32 / 17.0 - 0.5)
+            .collect();
+        let input: Vec<f32> = (0..block_size * 8)
+            .map(|n| (n as f32 * 0.37).sin())
+            .collect();
+
+        let blocks: Vec<&[f32]> = input.chunks(block_size).collect();
+        let full = run_blocks(&ir, block_size, &blocks);
+        let chunked = run_chunked(&ir, block_size, &input, &[7, 29, 1, 50]);
+        assert_eq!(chunked, full);
+    }
+
+    /// `reset` mid-partition restarts partition alignment cleanly.
+    #[test]
+    fn reset_mid_partition_matches_fresh() {
+        let block_size = 16;
+        let ir: Vec<f32> = (0..50).map(|k| 1.0 / (k + 1) as f32).collect();
+        let input: Vec<f32> = (0..96).map(|n| (n as f32 * 0.21).cos()).collect();
+
+        let mut conv = HybridConvolver::new(&ir, block_size);
+        let mut scratch = [0.0f32; 5];
+        conv.process_any(&[1.0; 5], &mut scratch); // leaves pos = 5
+        conv.reset();
+        let mut got = vec![0.0f32; input.len()];
+        conv.process_any(&input, &mut got);
+
+        assert_close("reset", &got, &naive(&ir, &input), EPSILON);
     }
 
     // ── Non-finite input─────────────────────────────────────────

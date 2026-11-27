@@ -351,7 +351,8 @@ impl CabProcessor {
         }
     }
 
-    /// Fixed render block size the processor and its convolvers require.
+    /// Partition size of the convolvers, and the longest block
+    /// [`process`](Self::process) accepts in one call.
     #[inline]
     pub fn block_size(&self) -> usize {
         self.block_size
@@ -380,15 +381,25 @@ impl CabProcessor {
     /// - `inputs` — one slice per input channel (mono = 1, stereo = 2).
     /// - `outputs` — one mutable slice per output channel.
     ///
-    /// Every slice must be exactly `block_size` long (the convolvers require a
-    /// fixed block).  **Real-time safe** — no allocation, no locking.
+    /// Every slice must share one length of **at most** `block_size`; it may
+    /// change from call to call.  The convolvers split it at partition
+    /// boundaries internally, so the output has **zero latency**.
+    ///
+    /// **Real-time safe** — no allocation, no locking.
     pub fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]]) {
         debug_assert!(!inputs.is_empty(), "need at least one input channel");
 
         // Consume a freshly-built cab if one arrived since the last block.
         self.poll_activation();
 
-        let n = self.block_size;
+        let n = outputs
+            .iter()
+            .map(|out| out.len())
+            .chain(inputs.iter().map(|input| input.len()))
+            .min()
+            .unwrap_or(0);
+        debug_assert!(n <= self.block_size, "block exceeds block_size");
+        let n = n.min(self.block_size);
         let (ig, og, mix, bypass) = (self.input_gain, self.output_gain, self.mix, self.bypass);
 
         for (c, out) in outputs.iter_mut().enumerate() {
@@ -402,28 +413,29 @@ impl CabProcessor {
             }
 
             let ch = &mut self.channels[c];
+            let (xg, hp, wet) = (&mut ch.xg[..n], &mut ch.hp[..n], &mut ch.wet[..n]);
 
             // Input trim → dry reference.
-            for (x, &i) in ch.xg.iter_mut().zip(input.iter()) {
+            for (x, &i) in xg.iter_mut().zip(input.iter()) {
                 *x = i * ig;
             }
 
             if !ch.wet_enabled {
                 // Empty / disabled slot: dry passthrough with the gain trims.
-                for (o, &x) in out.iter_mut().zip(ch.xg.iter()) {
+                for (o, &x) in out.iter_mut().zip(xg.iter()) {
                     *o = x * og;
                 }
                 continue;
             }
 
             // hp = low-cut(dry); wet = high-cut(convolve(hp)).
-            ch.hp.copy_from_slice(&ch.xg);
-            ch.low_cut.process_block(&mut ch.hp);
-            ch.xfade.process(&ch.hp, &mut ch.wet);
-            ch.high_cut.process_block(&mut ch.wet);
+            hp.copy_from_slice(xg);
+            ch.low_cut.process_block(hp);
+            ch.xfade.process(hp, wet);
+            ch.high_cut.process_block(wet);
 
             // Dry/wet blend, then output trim.
-            for ((o, &dry), &wet) in out.iter_mut().zip(ch.xg.iter()).zip(ch.wet.iter()) {
+            for ((o, &dry), &wet) in out.iter_mut().zip(xg.iter()).zip(wet.iter()) {
                 *o = ((1.0 - mix) * dry + mix * wet) * og;
             }
         }

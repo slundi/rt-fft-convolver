@@ -17,8 +17,11 @@ platform package (see [packaging](../packaging/README.md)) or copy the bundle:
 ## I/O and latency
 
 Mono → stereo (the guitar case) or stereo → stereo.  A `HybridConvolver` runs
-per output channel.  The plugin reports its processing latency to the host, so
-your DAW compensates automatically.
+per output channel.  Latency is **zero samples** at any host buffer size: the
+first 512 IR taps are convolved directly, sample by sample, and the FFT tail
+is scheduled so it lands exactly on time — nothing to compensate, nothing to
+feel while playing.  With host buffers smaller than 512 samples, CPU use is
+bursty: the tail FFT runs on the buffer that completes each 512-sample block.
 
 ## Slots
 

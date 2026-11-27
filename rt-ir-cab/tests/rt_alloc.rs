@@ -130,8 +130,16 @@ fn many_activations_never_touch_the_heap_in_process() {
             ..params()
         });
         controller.activate(slot_for(index)); // allocates — off the RT section
-        for _ in 0..3 {
-            render_measured(&mut processor, &input, &mut out_l, &mut out_r);
+        // Host-sized pieces that straddle partition boundaries, so the
+        // zero-latency path splits and completes partitions mid-call.
+        for len in [BLOCK, 13, BLOCK - 13, 1, 50] {
+            let len = len.min(BLOCK);
+            render_measured(
+                &mut processor,
+                &input[..len],
+                &mut out_l[..len],
+                &mut out_r[..len],
+            );
         }
     }
 

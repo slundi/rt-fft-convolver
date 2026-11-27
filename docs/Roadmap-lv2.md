@@ -92,8 +92,9 @@ Guitar / bass cabinet simulator.
 
 - [x] **I/O**:
   - Mono in → stereo out (default), stereo in → stereo out — two
-    `AudioIOLayout`s; a `StereoBlockAdapter` bridges variable host buffers to
-    the convolver's fixed block (reports `block_size` latency).
+    `AudioIOLayout`s; a `StereoBlockAdapter` cuts variable host buffers into
+    `≤ block_size` chunks rendered by `HybridConvolver::process_any`, which
+    splits at partition boundaries — **0 samples** of reported latency.
   - Uses `HybridConvolver` per output channel (via `SlotCrossfader`).
 - [x] **Slot controls** (× 8):
   - `IR File N` — persisted per-slot path, restored on load and (re)built off

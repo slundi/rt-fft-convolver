@@ -41,8 +41,9 @@ use crate::params::{
     CROSSFADE_MS_RANGE, CabParams, GAIN_DB_RANGE, HIGH_CUT_RANGE, LOW_CUT_RANGE, NUM_SLOTS,
 };
 
-/// Fixed internal render block.  The plugin reports `BLOCK_SIZE` samples of
-/// latency (see [`StereoBlockAdapter`]).
+/// Convolver partition size: the direct-head length and the FFT block of the
+/// tail.  Host buffers of any length are processed without added latency —
+/// the plugin reports `0` (see [`StereoBlockAdapter`]).
 const BLOCK_SIZE: usize = 512;
 
 /// Waveform preview resolution (buckets across the frame width).
