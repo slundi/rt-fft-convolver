@@ -1,4 +1,4 @@
-//! `nih-plug` wrapper for the neural amp (compiled only with the `nih`
+//! `nice-plug` wrapper for the neural amp (compiled only with the `nih`
 //! feature).
 //!
 //! This is the thin framework layer over the tested, framework-agnostic
@@ -9,7 +9,7 @@
 //! # Threading
 //!
 //! - The [`NeuralAmpController`] lives behind a `Mutex` shared with the
-//!   `nih-plug` **background task** executor.  Model loading and preparation
+//!   `nice-plug` **background task** executor.  Model loading and preparation
 //!   (both allocate) happen there, never on the audio thread.
 //! - `process()` only polls the lock-free handoff for freshly-published
 //!   models, applies the smoothed parameters, and renders — allocation-free.
@@ -20,7 +20,7 @@
 //!   [`rt_neural_core::loader`]; model loading is triggered via
 //!   [`load_slot`](NeuralAmpController::load_slot) with a
 //!   pre-built [`PreparedModel`](rt_neural_core::PreparedModel) for now.
-//! - The `nih-plug-egui` editor (slot rack, input meter with sweet-spot
+//! - The `nice-plug-egui` editor (slot rack, input meter with sweet-spot
 //!   indicator, model metadata, MIDI activity LED) is Phase 3.
 //! - `lv2lint` / `clap-validator` / `pluginval` host validation is Phase 4.
 
@@ -28,9 +28,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nih_plug::prelude::*;
+use nice_plug::prelude::*;
 #[cfg(feature = "gui")]
-use nih_plug_egui::{EguiState, create_egui_editor, egui, widgets};
+use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize};
+#[cfg(feature = "gui")]
+use nice_plug_egui::{
+    EguiEditor, EguiEditorState, EguiNiceSettings, NiceEguiApp, RepaintNotifier,
+    create_egui_editor, widgets,
+};
 use parking_lot::Mutex as PlMutex;
 use rt_ir_plugin_core::SlotEvent;
 #[cfg(feature = "gui")]
@@ -142,10 +147,6 @@ struct NeuralAmpPluginParams {
     /// Learned MIDI CC for `Current Slot`, persisted across sessions.
     #[persist = "learn_cc"]
     learn_cc: PlMutex<Option<u8>>,
-
-    #[cfg(feature = "gui")]
-    #[persist = "editor-state"]
-    editor_state: Arc<EguiState>,
 }
 
 impl Default for NeuralAmpPluginParams {
@@ -195,8 +196,6 @@ impl Default for NeuralAmpPluginParams {
             slots: core::array::from_fn(|_| SlotParams::default()),
             model_paths: PlMutex::new(vec![None; NUM_SLOTS]),
             learn_cc: PlMutex::new(None),
-            #[cfg(feature = "gui")]
-            editor_state: EguiState::from_size(640, 380),
         }
     }
 }
@@ -220,9 +219,9 @@ impl NeuralAmpPluginParams {
 /// The neural amp plugin instance.
 pub struct NeuralAmpPlugin {
     params: Arc<NeuralAmpPluginParams>,
-    /// Shared with the background-task executor; built in `initialize`.
+    /// Shared with the background-task executor; built in `activate`.
     controller: Arc<Mutex<Option<NeuralAmpController>>>,
-    /// Audio-thread renderer; built in `initialize`.
+    /// Audio-thread renderer; built in `activate`.
     adapter: Option<MonoBlockAdapter>,
 
     // Change detection so we only dispatch tasks when a value actually moves.
@@ -247,6 +246,11 @@ pub struct NeuralAmpPlugin {
     /// the background task executor after a load.
     #[cfg(feature = "gui")]
     metadata_mirror: Arc<Mutex<Vec<Option<ModelMetadata>>>>,
+
+    /// Editor window size / open flag.  Not persisted: nice-plug leaves the
+    /// window size to the host.
+    #[cfg(feature = "gui")]
+    editor_state: Arc<EguiEditorState>,
 }
 
 impl Default for NeuralAmpPlugin {
@@ -265,6 +269,8 @@ impl Default for NeuralAmpPlugin {
             learning: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "gui")]
             metadata_mirror: Arc::new(Mutex::new(vec![None; NUM_SLOTS])),
+            #[cfg(feature = "gui")]
+            editor_state: EguiEditorState::from_size(EDITOR_SIZE, 1.0),
         }
     }
 }
@@ -303,6 +309,296 @@ fn lerp_color(source: egui::Color32, target: egui::Color32, fraction: f32) -> eg
     )
 }
 
+/// Initial editor window size, in logical pixels.
+#[cfg(feature = "gui")]
+const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(640.0, 380.0);
+
+/// The egui editor: the handles shared with the audio thread plus the
+/// display state.  Created once in [`Plugin::editor`] and kept across window
+/// close / re-open.
+#[cfg(feature = "gui")]
+pub struct NeuralAmpEditor {
+    params: Arc<NeuralAmpPluginParams>,
+    midi_counter: Arc<AtomicU32>,
+    input_meter: Arc<AtomicU32>,
+    learning: Arc<AtomicBool>,
+    metadata_mirror: Arc<Mutex<Vec<Option<ModelMetadata>>>>,
+    executor: AsyncExecutor<NeuralAmpPlugin>,
+    /// Host GUI context for parameter edits; `Some` only while the window is open.
+    gui_context: Option<GuiContext>,
+    state: NeuralEditorState,
+}
+
+#[cfg(feature = "gui")]
+impl NiceEguiApp for NeuralAmpEditor {
+    fn build(
+        &mut self,
+        _egui_ctx: egui::Context,
+        nice_gui_ctx: GuiContext,
+        _frame: &mut nice_plug_egui::Frame,
+    ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
+        self.gui_context = Some(nice_gui_ctx);
+        Ok(())
+    }
+
+    fn editor_closed(&mut self) {
+        self.gui_context = None;
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut nice_plug_egui::Frame) {
+        use egui::{Color32, Sense, Stroke, vec2};
+
+        // Violet accent, per UI-lv2.md § design tokens (`accent.neural`).
+        const ACCENT: Color32 = Color32::from_rgb(0x7c, 0x5c, 0xff);
+        const METER_BG: Color32 = Color32::from_rgb(0x14, 0x18, 0x1e);
+        const METER_FILL: Color32 = Color32::from_rgb(0x64, 0x74, 0xa0);
+        const SWEET_SPOT_BAND: Color32 = Color32::from_rgba_premultiplied(0x7c, 0x5c, 0xff, 0x40);
+
+        let Some(gui_context) = self.gui_context.as_ref() else {
+            return;
+        };
+        let setter = &gui_context.param_setter();
+        let state = &mut self.state;
+        let params = &self.params;
+        let midi_counter = &self.midi_counter;
+        let input_meter = &self.input_meter;
+        let learning = &self.learning;
+        let metadata_mirror = &self.metadata_mirror;
+        let executor = &self.executor;
+
+        // ── MIDI LED decay ────────────────────────────────────────
+        let count = midi_counter.load(Ordering::Relaxed);
+        if count != state.last_midi {
+            state.last_midi = count;
+            state.midi.trigger(true);
+        }
+        state.midi.decay(0.08);
+
+        // Escape cancels an in-flight MIDI-learn.
+        if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape))
+            && learning.load(Ordering::Relaxed)
+        {
+            learning.store(false, Ordering::Relaxed);
+            executor.execute_background(NeuralAmpTask::LearnCc(None));
+        }
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            // ── Header: name · MIDI LED · bypass ───────────────────
+            ui.horizontal(|ui| {
+                ui.heading("RT Neural Amp");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
+                    let (led_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    let base_color = match state.midi.status() {
+                        MidiStatus::Recognised => Color32::from_rgb(0x4e, 0xc3, 0x6a),
+                        MidiStatus::Unrecognised => Color32::from_rgb(0xd9, 0x4a, 0x4a),
+                        MidiStatus::Idle => Color32::from_gray(0x30),
+                    };
+                    let led_color =
+                        lerp_color(Color32::from_gray(0x30), base_color, state.midi.level());
+                    ui.painter()
+                        .circle_filled(led_rect.center(), 6.0, led_color);
+                    ui.label("MIDI");
+                });
+            });
+            ui.separator();
+
+            // ── Slot rack: 8 pads with drag-drop + right-click learn.
+            let current_slot = params.current_slot.value();
+            let mut pad_rects = [egui::Rect::NOTHING; NUM_SLOTS];
+            ui.horizontal(|ui| {
+                for (slot_index, rect) in pad_rects.iter_mut().enumerate() {
+                    let loaded = params.model_paths.lock()[slot_index].is_some();
+                    let enabled = params.slots[slot_index].enabled.value();
+                    let visual_state =
+                        pad_state(loaded, enabled, slot_index as i32 == current_slot);
+                    let response = ui.add_sized(
+                        vec2(56.0, 44.0),
+                        egui::Button::new(format!("{}", slot_index + 1))
+                            .fill(pad_fill(visual_state, ACCENT)),
+                    );
+                    *rect = response.rect;
+                    if response.clicked() {
+                        setter.begin_set_parameter(&params.current_slot);
+                        setter.set_parameter(&params.current_slot, slot_index as i32);
+                        setter.end_set_parameter(&params.current_slot);
+                    }
+                    // Right-click: MIDI-learn on Current Slot.
+                    if response.secondary_clicked() {
+                        learning.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+
+            // ── Drag-and-drop a file onto a pad → load that slot ──
+            let dropped_files = ui.ctx().input(|input| input.raw.dropped_files.clone());
+            if !dropped_files.is_empty()
+                && let Some(cursor) = ui.ctx().input(|input| input.pointer.hover_pos())
+                && let Some(target_slot) = pad_rects.iter().position(|rect| rect.contains(cursor))
+            {
+                for file in dropped_files {
+                    let path = file.path().to_path_buf();
+                    params.model_paths.lock()[target_slot] =
+                        Some(path.to_string_lossy().into_owned());
+                    executor.execute_background(NeuralAmpTask::Load {
+                        slot: target_slot,
+                        path,
+                    });
+                    setter.begin_set_parameter(&params.current_slot);
+                    setter.set_parameter(&params.current_slot, target_slot as i32);
+                    setter.end_set_parameter(&params.current_slot);
+                }
+            }
+            ui.separator();
+
+            // ── Input meter with sweet-spot band ──────────────────
+            ui.horizontal(|ui| {
+                ui.label("Input");
+                let (meter_rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width() - 60.0, 18.0), Sense::hover());
+                ui.painter().rect_filled(meter_rect, 2.0, METER_BG);
+
+                // Sweet-spot band: default -18 dBFS, overridable per
+                // the currently active slot's ModelMetadata.
+                let sweet_dbfs = metadata_mirror
+                    .lock()
+                    .ok()
+                    .and_then(|mirror| {
+                        mirror.get(current_slot as usize).and_then(|slot_meta| {
+                            slot_meta.as_ref().map(ModelMetadata::sweet_spot_dbfs)
+                        })
+                    })
+                    .unwrap_or(DEFAULT_SWEET_SPOT_DBFS);
+
+                // Map dBFS ∈ [-60, 0] → [0, 1] normalised meter x.
+                let normalise = |dbfs: f32| ((dbfs + 60.0) / 60.0).clamp(0.0, 1.0);
+                let sweet_center = normalise(sweet_dbfs);
+                let band_half_width = 3.0 / 60.0; // ±3 dB band
+                let band_left = (sweet_center - band_half_width).clamp(0.0, 1.0);
+                let band_right = (sweet_center + band_half_width).clamp(0.0, 1.0);
+                let band = egui::Rect::from_min_max(
+                    egui::pos2(
+                        meter_rect.left() + meter_rect.width() * band_left,
+                        meter_rect.top(),
+                    ),
+                    egui::pos2(
+                        meter_rect.left() + meter_rect.width() * band_right,
+                        meter_rect.bottom(),
+                    ),
+                );
+                ui.painter().rect_filled(band, 0.0, SWEET_SPOT_BAND);
+
+                // Level bar.
+                let level_dbfs = f32::from_bits(input_meter.load(Ordering::Relaxed));
+                let fill_x = normalise(level_dbfs);
+                let fill = egui::Rect::from_min_max(
+                    meter_rect.left_top(),
+                    egui::pos2(
+                        meter_rect.left() + meter_rect.width() * fill_x,
+                        meter_rect.bottom(),
+                    ),
+                );
+                ui.painter().rect_filled(fill, 2.0, METER_FILL);
+                ui.painter().rect_stroke(
+                    meter_rect,
+                    2.0,
+                    Stroke::new(1.0, Color32::from_gray(0x40)),
+                    egui::StrokeKind::Middle,
+                );
+                ui.label(format!("{level_dbfs:>5.1} dB"));
+            });
+
+            // ── Model metadata panel ──────────────────────────────
+            let metadata_snapshot = metadata_mirror
+                .lock()
+                .ok()
+                .and_then(|mirror| mirror.get(current_slot as usize).cloned())
+                .flatten();
+            ui.group(|ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(format!("Slot {} · Model info", current_slot + 1)).strong(),
+                );
+                egui::Grid::new("metadata-grid")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        let (arch, params_text, sr_text, gear, format_name) =
+                            match metadata_snapshot.as_ref() {
+                                None => (
+                                    "—".to_string(),
+                                    "—".to_string(),
+                                    "—".to_string(),
+                                    "empty slot".to_string(),
+                                    "—".to_string(),
+                                ),
+                                Some(meta) => (
+                                    // Architecture / parameter count come from the
+                                    // controller's `slot_architecture` / `slot_parameter_count`
+                                    // (populated by the loader task); we surface the
+                                    // metadata fields here.
+                                    meta.format_name
+                                        .clone()
+                                        .unwrap_or_else(|| "unknown arch".into()),
+                                    "—".into(),
+                                    meta.training_sample_rate
+                                        .map(|hz| format!("{hz} Hz"))
+                                        .unwrap_or_else(|| "unknown".into()),
+                                    meta.source_gear_name
+                                        .clone()
+                                        .unwrap_or_else(|| "unknown".into()),
+                                    meta.format_name.clone().unwrap_or_else(|| "unknown".into()),
+                                ),
+                            };
+                        ui.label("Architecture");
+                        ui.label(arch);
+                        ui.end_row();
+                        ui.label("Parameters");
+                        ui.label(params_text);
+                        ui.end_row();
+                        ui.label("Train sr");
+                        ui.label(sr_text);
+                        ui.end_row();
+                        ui.label("Source");
+                        ui.label(gear);
+                        ui.end_row();
+                        ui.label("Format");
+                        ui.label(format_name);
+                        ui.end_row();
+                    });
+            });
+
+            // ── Global controls ────────────────────────────────────
+            egui::Grid::new("neural-controls").show(ui, |ui| {
+                for (label, param) in [
+                    ("In Gain", &params.input_gain_db),
+                    ("Out Gain", &params.output_gain_db),
+                    ("Mix", &params.mix),
+                    ("Crossfade", &params.crossfade_ms),
+                ] {
+                    ui.label(label);
+                    ui.add(widgets::ParamSlider::for_param(param, setter));
+                    ui.end_row();
+                }
+                ui.label("Slot Trim");
+                ui.add(widgets::ParamSlider::for_param(
+                    &params.slots[current_slot as usize].trim_db,
+                    setter,
+                ));
+                ui.end_row();
+            });
+
+            // ── Learn-mode notice ─────────────────────────────────
+            if learning.load(Ordering::Relaxed) {
+                ui.separator();
+                ui.colored_label(
+                    ACCENT,
+                    "🎛 MIDI-learn armed — send a CC to bind Current Slot (Esc cancels)",
+                );
+            }
+        });
+    }
+}
+
 impl Plugin for NeuralAmpPlugin {
     const NAME: &'static str = "RT Neural Amp";
     const VENDOR: &'static str = "Sébastien Lundi";
@@ -321,6 +617,10 @@ impl Plugin for NeuralAmpPlugin {
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
+    #[cfg(feature = "gui")]
+    type Editor = EguiEditor<NeuralAmpEditor>;
+    #[cfg(not(feature = "gui"))]
+    type Editor = ();
     type SysExMessage = ();
     type BackgroundTask = NeuralAmpTask;
 
@@ -329,270 +629,22 @@ impl Plugin for NeuralAmpPlugin {
     }
 
     #[cfg(feature = "gui")]
-    fn editor(&mut self, async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        use egui::{Color32, Sense, Stroke, vec2};
-
-        // Violet accent, per UI-lv2.md § design tokens (`accent.neural`).
-        const ACCENT: Color32 = Color32::from_rgb(0x7c, 0x5c, 0xff);
-        const PANEL: Color32 = Color32::from_rgb(0x1a, 0x1e, 0x24);
-        const METER_BG: Color32 = Color32::from_rgb(0x14, 0x18, 0x1e);
-        const METER_FILL: Color32 = Color32::from_rgb(0x64, 0x74, 0xa0);
-        const SWEET_SPOT_BAND: Color32 = Color32::from_rgba_premultiplied(0x7c, 0x5c, 0xff, 0x40);
-
-        let params = self.params.clone();
-        let midi_counter = self.midi_counter.clone();
-        let input_meter = self.input_meter_dbfs.clone();
-        let learning = self.learning.clone();
-        let metadata_mirror = self.metadata_mirror.clone();
-        let executor = async_executor;
-
+    fn editor(&mut self, async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        let app = NeuralAmpEditor {
+            params: self.params.clone(),
+            midi_counter: self.midi_counter.clone(),
+            input_meter: self.input_meter_dbfs.clone(),
+            learning: self.learning.clone(),
+            metadata_mirror: self.metadata_mirror.clone(),
+            executor: async_executor,
+            gui_context: None,
+            state: NeuralEditorState::default(),
+        };
         create_egui_editor(
-            self.params.editor_state.clone(),
-            NeuralEditorState::default(),
-            |_ctx, _state| {},
-            move |ctx, setter, state| {
-                // ── MIDI LED decay ────────────────────────────────────────
-                let count = midi_counter.load(Ordering::Relaxed);
-                if count != state.last_midi {
-                    state.last_midi = count;
-                    state.midi.trigger(true);
-                }
-                state.midi.decay(0.08);
-
-                // Escape cancels an in-flight MIDI-learn.
-                if ctx.input(|input| input.key_pressed(egui::Key::Escape))
-                    && learning.load(Ordering::Relaxed)
-                {
-                    learning.store(false, Ordering::Relaxed);
-                    executor.execute_background(NeuralAmpTask::LearnCc(None));
-                }
-
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    // ── Header: name · MIDI LED · bypass ───────────────────
-                    ui.horizontal(|ui| {
-                        ui.heading("RT Neural Amp");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
-                            let (led_rect, _) =
-                                ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                            let base_color = match state.midi.status() {
-                                MidiStatus::Recognised => Color32::from_rgb(0x4e, 0xc3, 0x6a),
-                                MidiStatus::Unrecognised => Color32::from_rgb(0xd9, 0x4a, 0x4a),
-                                MidiStatus::Idle => Color32::from_gray(0x30),
-                            };
-                            let led_color = lerp_color(
-                                Color32::from_gray(0x30),
-                                base_color,
-                                state.midi.level(),
-                            );
-                            ui.painter()
-                                .circle_filled(led_rect.center(), 6.0, led_color);
-                            ui.label("MIDI");
-                        });
-                    });
-                    ui.separator();
-
-                    // ── Slot rack: 8 pads with drag-drop + right-click learn.
-                    let current_slot = params.current_slot.value();
-                    let mut pad_rects = [egui::Rect::NOTHING; NUM_SLOTS];
-                    ui.horizontal(|ui| {
-                        for (slot_index, rect) in pad_rects.iter_mut().enumerate() {
-                            let loaded = params.model_paths.lock()[slot_index].is_some();
-                            let enabled = params.slots[slot_index].enabled.value();
-                            let visual_state =
-                                pad_state(loaded, enabled, slot_index as i32 == current_slot);
-                            let response = ui.add_sized(
-                                vec2(56.0, 44.0),
-                                egui::Button::new(format!("{}", slot_index + 1))
-                                    .fill(pad_fill(visual_state, ACCENT)),
-                            );
-                            *rect = response.rect;
-                            if response.clicked() {
-                                setter.begin_set_parameter(&params.current_slot);
-                                setter.set_parameter(&params.current_slot, slot_index as i32);
-                                setter.end_set_parameter(&params.current_slot);
-                            }
-                            // Right-click: MIDI-learn on Current Slot.
-                            if response.secondary_clicked() {
-                                learning.store(true, Ordering::Relaxed);
-                            }
-                        }
-                    });
-
-                    // ── Drag-and-drop a file onto a pad → load that slot ──
-                    let dropped_files = ctx.input(|input| input.raw.dropped_files.clone());
-                    if !dropped_files.is_empty()
-                        && let Some(cursor) = ctx.input(|input| input.pointer.hover_pos())
-                        && let Some(target_slot) =
-                            pad_rects.iter().position(|rect| rect.contains(cursor))
-                    {
-                        for file in dropped_files {
-                            if let Some(path) = file.path {
-                                params.model_paths.lock()[target_slot] =
-                                    Some(path.to_string_lossy().into_owned());
-                                executor.execute_background(NeuralAmpTask::Load {
-                                    slot: target_slot,
-                                    path,
-                                });
-                                setter.begin_set_parameter(&params.current_slot);
-                                setter.set_parameter(&params.current_slot, target_slot as i32);
-                                setter.end_set_parameter(&params.current_slot);
-                            }
-                        }
-                    }
-                    ui.separator();
-
-                    // ── Input meter with sweet-spot band ──────────────────
-                    ui.horizontal(|ui| {
-                        ui.label("Input");
-                        let (meter_rect, _) = ui.allocate_exact_size(
-                            vec2(ui.available_width() - 60.0, 18.0),
-                            Sense::hover(),
-                        );
-                        ui.painter().rect_filled(meter_rect, 2.0, METER_BG);
-
-                        // Sweet-spot band: default -18 dBFS, overridable per
-                        // the currently active slot's ModelMetadata.
-                        let sweet_dbfs = metadata_mirror
-                            .lock()
-                            .ok()
-                            .and_then(|mirror| {
-                                mirror.get(current_slot as usize).and_then(|slot_meta| {
-                                    slot_meta.as_ref().map(ModelMetadata::sweet_spot_dbfs)
-                                })
-                            })
-                            .unwrap_or(DEFAULT_SWEET_SPOT_DBFS);
-
-                        // Map dBFS ∈ [-60, 0] → [0, 1] normalised meter x.
-                        let normalise = |dbfs: f32| ((dbfs + 60.0) / 60.0).clamp(0.0, 1.0);
-                        let sweet_center = normalise(sweet_dbfs);
-                        let band_half_width = 3.0 / 60.0; // ±3 dB band
-                        let band_left = (sweet_center - band_half_width).clamp(0.0, 1.0);
-                        let band_right = (sweet_center + band_half_width).clamp(0.0, 1.0);
-                        let band = egui::Rect::from_min_max(
-                            egui::pos2(
-                                meter_rect.left() + meter_rect.width() * band_left,
-                                meter_rect.top(),
-                            ),
-                            egui::pos2(
-                                meter_rect.left() + meter_rect.width() * band_right,
-                                meter_rect.bottom(),
-                            ),
-                        );
-                        ui.painter().rect_filled(band, 0.0, SWEET_SPOT_BAND);
-
-                        // Level bar.
-                        let level_dbfs = f32::from_bits(input_meter.load(Ordering::Relaxed));
-                        let fill_x = normalise(level_dbfs);
-                        let fill = egui::Rect::from_min_max(
-                            meter_rect.left_top(),
-                            egui::pos2(
-                                meter_rect.left() + meter_rect.width() * fill_x,
-                                meter_rect.bottom(),
-                            ),
-                        );
-                        ui.painter().rect_filled(fill, 2.0, METER_FILL);
-                        ui.painter().rect_stroke(
-                            meter_rect,
-                            2.0,
-                            Stroke::new(1.0, Color32::from_gray(0x40)),
-                            egui::StrokeKind::Middle,
-                        );
-                        ui.label(format!("{level_dbfs:>5.1} dB"));
-                    });
-
-                    // ── Model metadata panel ──────────────────────────────
-                    let metadata_snapshot = metadata_mirror
-                        .lock()
-                        .ok()
-                        .and_then(|mirror| mirror.get(current_slot as usize).cloned())
-                        .flatten();
-                    ui.group(|ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(
-                            egui::RichText::new(format!("Slot {} · Model info", current_slot + 1))
-                                .strong(),
-                        );
-                        egui::Grid::new("metadata-grid")
-                            .num_columns(2)
-                            .show(ui, |ui| {
-                                let (arch, params_text, sr_text, gear, format_name) =
-                                    match metadata_snapshot.as_ref() {
-                                        None => (
-                                            "—".to_string(),
-                                            "—".to_string(),
-                                            "—".to_string(),
-                                            "empty slot".to_string(),
-                                            "—".to_string(),
-                                        ),
-                                        Some(meta) => (
-                                            // Architecture / parameter count come from the
-                                            // controller's `slot_architecture` / `slot_parameter_count`
-                                            // (populated by the loader task); we surface the
-                                            // metadata fields here.
-                                            meta.format_name
-                                                .clone()
-                                                .unwrap_or_else(|| "unknown arch".into()),
-                                            "—".into(),
-                                            meta.training_sample_rate
-                                                .map(|hz| format!("{hz} Hz"))
-                                                .unwrap_or_else(|| "unknown".into()),
-                                            meta.source_gear_name
-                                                .clone()
-                                                .unwrap_or_else(|| "unknown".into()),
-                                            meta.format_name
-                                                .clone()
-                                                .unwrap_or_else(|| "unknown".into()),
-                                        ),
-                                    };
-                                ui.label("Architecture");
-                                ui.label(arch);
-                                ui.end_row();
-                                ui.label("Parameters");
-                                ui.label(params_text);
-                                ui.end_row();
-                                ui.label("Train sr");
-                                ui.label(sr_text);
-                                ui.end_row();
-                                ui.label("Source");
-                                ui.label(gear);
-                                ui.end_row();
-                                ui.label("Format");
-                                ui.label(format_name);
-                                ui.end_row();
-                            });
-                    });
-
-                    // ── Global controls ────────────────────────────────────
-                    egui::Grid::new("neural-controls").show(ui, |ui| {
-                        for (label, param) in [
-                            ("In Gain", &params.input_gain_db),
-                            ("Out Gain", &params.output_gain_db),
-                            ("Mix", &params.mix),
-                            ("Crossfade", &params.crossfade_ms),
-                        ] {
-                            ui.label(label);
-                            ui.add(widgets::ParamSlider::for_param(param, setter));
-                            ui.end_row();
-                        }
-                        ui.label("Slot Trim");
-                        ui.add(widgets::ParamSlider::for_param(
-                            &params.slots[current_slot as usize].trim_db,
-                            setter,
-                        ));
-                        ui.end_row();
-                    });
-
-                    // ── Learn-mode notice ─────────────────────────────────
-                    if learning.load(Ordering::Relaxed) {
-                        ui.separator();
-                        ui.colored_label(
-                            ACCENT,
-                            "🎛 MIDI-learn armed — send a CC to bind Current Slot (Esc cancels)",
-                        );
-                    }
-                });
-            },
+            self.editor_state.clone(),
+            RepaintNotifier::new(),
+            EguiNiceSettings::default(),
+            app,
         )
     }
 
@@ -614,21 +666,21 @@ impl Plugin for NeuralAmpPlugin {
                     // slot untouched — the plugin still passes audio through
                     // dry, and the metadata mirror keeps its existing
                     // "unknown" entry for the target slot.
-                    nih_error!(
+                    nice_error!(
                         "model loader not implemented in Phase 3; slot {slot} left unchanged"
                     );
                     #[cfg(feature = "gui")]
                     {
-                        if let Ok(mut mirror) = metadata_mirror.lock() {
-                            if let Some(cell) = mirror.get_mut(slot) {
-                                *cell = controller.slot_metadata(slot);
-                            }
+                        if let Ok(mut mirror) = metadata_mirror.lock()
+                            && let Some(cell) = mirror.get_mut(slot)
+                        {
+                            *cell = controller.slot_metadata(slot);
                         }
                     }
                 }
                 NeuralAmpTask::Activate(slot) => {
                     if let Err(error) = controller.activate(slot) {
-                        nih_error!("activate({slot}) failed: {error}");
+                        nice_error!("activate({slot}) failed: {error}");
                     }
                 }
                 NeuralAmpTask::Midi(event) => {
@@ -647,11 +699,11 @@ impl Plugin for NeuralAmpPlugin {
         })
     }
 
-    fn initialize(
+    fn activate(
         &mut self,
         _audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        context: &mut impl InitContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         let sample_rate = buffer_config.sample_rate as u32;
         let snapshot = self.params.snapshot();
@@ -801,5 +853,5 @@ impl Vst3Plugin for NeuralAmpPlugin {
         &[Vst3SubCategory::Fx, Vst3SubCategory::Distortion];
 }
 
-nih_export_clap!(NeuralAmpPlugin);
-nih_export_vst3!(NeuralAmpPlugin);
+nice_export_clap!(NeuralAmpPlugin);
+nice_export_vst3!(NeuralAmpPlugin);

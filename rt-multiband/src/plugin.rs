@@ -1,4 +1,4 @@
-//! `nih-plug` wrapper for `rt-multiband` (compiled only with the `nih` feature).
+//! `nice-plug` wrapper for `rt-multiband` (compiled only with the `nih` feature).
 //!
 //! A thin framework layer over the tested, framework-agnostic
 //! [`engine`](crate::engine): it declares the automatable parameters (global +
@@ -9,7 +9,7 @@
 //! # Threading
 //!
 //! v1 has no reallocating parameter change, so there is **no background
-//! controller** — the [`MultibandProcessor`] is built in `initialize` (off the
+//! controller** — the [`MultibandProcessor`] is built in `activate` (off the
 //! audio thread, where the host reports the sample rate) and applies every
 //! control in place. `process()` is allocation-free.
 //!
@@ -27,7 +27,7 @@
 //!
 //! # Editor (Phase 3, `gui` feature)
 //!
-//! A `nih-plug-egui` editor: an input spectrum with three draggable crossover
+//! A `nice-plug-egui` editor: an input spectrum with three draggable crossover
 //! lines, per-band gain-reduction meters, per-band transfer curves, solo/mute,
 //! and global in/out meters. The audio thread publishes read-only telemetry
 //! through packed atomics; the display-only [`SpectrumProbe`] runs **only while
@@ -38,9 +38,11 @@ use std::sync::Arc;
 #[cfg(feature = "gui")]
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use nih_plug::prelude::*;
 #[cfg(feature = "gui")]
-use nih_plug_egui::EguiState;
+use nice_plug::editor::dpi::LogicalSize;
+use nice_plug::prelude::*;
+#[cfg(feature = "gui")]
+use nice_plug_egui::EguiEditorState;
 
 use crate::engine::MultibandProcessor;
 use crate::params::{
@@ -55,6 +57,9 @@ use crate::spectrum::SpectrumProbe;
 use crate::ui::{DISPLAY_MIN_HZ, SILENCE_DBFS, peak_dbfs};
 use rt_multiband_core::NUM_BANDS;
 
+/// Initial editor window size, in logical pixels.
+#[cfg(feature = "gui")]
+const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(680.0, 560.0);
 /// Analysis frame for the editor spectrum probe (display only).
 #[cfg(feature = "gui")]
 const SPECTRUM_FRAME: usize = 1_024;
@@ -62,7 +67,7 @@ const SPECTRUM_FRAME: usize = 1_024;
 #[cfg(feature = "gui")]
 const SPECTRUM_BINS: usize = 56;
 
-/// `nih-plug` band-mode enum (mirrors [`BandModeChoice`]).
+/// `nice-plug` band-mode enum (mirrors [`BandModeChoice`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 enum BandModeParam {
     Compressor,
@@ -82,7 +87,7 @@ impl BandModeParam {
     }
 }
 
-/// `nih-plug` stereo-link enum (mirrors [`StereoLinkChoice`]).
+/// `nice-plug` stereo-link enum (mirrors [`StereoLinkChoice`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 enum LinkParam {
     #[name = "Stereo Linked"]
@@ -247,10 +252,6 @@ struct MultibandPluginParams {
 
     #[nested(array, group = "Bands")]
     bands: [BandPluginParams; NUM_BANDS],
-
-    #[cfg(feature = "gui")]
-    #[persist = "editor-state"]
-    editor_state: Arc<EguiState>,
 }
 
 impl Default for MultibandPluginParams {
@@ -299,8 +300,6 @@ impl Default for MultibandPluginParams {
             bypass: BoolParam::new("Bypass", false)
                 .with_value_to_string(formatters::v2s_bool_bypass()),
             bands,
-            #[cfg(feature = "gui")]
-            editor_state: EguiState::from_size(680, 560),
         }
     }
 }
@@ -328,7 +327,7 @@ impl MultibandPluginParams {
 /// The multi-band plugin instance.
 pub struct MultibandPlugin {
     params: Arc<MultibandPluginParams>,
-    /// Audio-thread renderer; built in `initialize`.
+    /// Audio-thread renderer; built in `activate`.
     processor: Option<MultibandProcessor>,
 
     /// Active per-band MIDI-CC threshold overrides (dB), cleared on host move.
@@ -359,6 +358,10 @@ pub struct MultibandPlugin {
     /// Reusable scratch for the probe output (off the audio-alloc path).
     #[cfg(feature = "gui")]
     spectrum_scratch: Vec<f32>,
+    /// Editor window size / open flag.  Not persisted: nice-plug leaves the
+    /// window size to the host.
+    #[cfg(feature = "gui")]
+    editor_state: Arc<EguiEditorState>,
 }
 
 impl Default for MultibandPlugin {
@@ -386,6 +389,8 @@ impl Default for MultibandPlugin {
             probe: None,
             #[cfg(feature = "gui")]
             spectrum_scratch: vec![0.0; SPECTRUM_BINS],
+            #[cfg(feature = "gui")]
+            editor_state: EguiEditorState::from_size(EDITOR_SIZE, 1.0),
         }
     }
 }
@@ -443,6 +448,10 @@ impl Plugin for MultibandPlugin {
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
+    #[cfg(feature = "gui")]
+    type Editor = nice_plug_egui::EguiEditor<editor::MultibandEditor>;
+    #[cfg(not(feature = "gui"))]
+    type Editor = ();
     type SysExMessage = ();
     type BackgroundTask = ();
 
@@ -451,15 +460,15 @@ impl Plugin for MultibandPlugin {
     }
 
     #[cfg(feature = "gui")]
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
         editor::create(self)
     }
 
-    fn initialize(
+    fn activate(
         &mut self,
         _audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        context: &mut impl InitContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         let sample_rate = buffer_config.sample_rate;
         let snapshot = self.params.snapshot();
@@ -507,7 +516,7 @@ impl Plugin for MultibandPlugin {
         // ── 3. Input metering + spectrum (gui, before the buffer is
         //       overwritten; the probe runs only while the editor is open). ──
         #[cfg(feature = "gui")]
-        let editor_open = self.params.editor_state.is_open();
+        let editor_open = self.editor_state.is_open();
         #[cfg(feature = "gui")]
         if editor_open {
             let slice = buffer.as_slice();
@@ -576,17 +585,20 @@ impl Vst3Plugin for MultibandPlugin {
         &[Vst3SubCategory::Fx, Vst3SubCategory::Dynamics];
 }
 
-nih_export_clap!(MultibandPlugin);
-nih_export_vst3!(MultibandPlugin);
+nice_export_clap!(MultibandPlugin);
+nice_export_vst3!(MultibandPlugin);
 
-/// The `nih-plug-egui` editor (Phase 3), isolated behind the `gui` feature.
+/// The `nice-plug-egui` editor (Phase 3), isolated behind the `gui` feature.
 #[cfg(feature = "gui")]
 mod editor {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use nih_plug::prelude::{Editor, FloatParam, ParamSetter};
-    use nih_plug_egui::{create_egui_editor, egui, widgets};
+    use nice_plug::context::gui::GuiContext;
+    use nice_plug::prelude::{FloatParam, ParamSetter};
+    use nice_plug_egui::{
+        EguiEditor, EguiNiceSettings, NiceEguiApp, RepaintNotifier, create_egui_editor, widgets,
+    };
 
     use super::{MultibandPlugin, MultibandPluginParams};
     use crate::ui::{
@@ -612,34 +624,73 @@ mod editor {
         dragging: Option<usize>,
     }
 
-    /// Build the editor, cloning the lock-free telemetry handles into the
-    /// drawing closure.
-    pub(super) fn create(plugin: &MultibandPlugin) -> Option<Box<dyn Editor>> {
-        let params = plugin.params.clone();
-        let band_gr = plugin.band_gr_db.clone();
-        let input_dbfs = plugin.input_dbfs.clone();
-        let output_dbfs = plugin.output_dbfs.clone();
-        let spectrum = plugin.spectrum.clone();
+    /// The egui editor: the lock-free telemetry handles plus the display
+    /// state.  Created once in [`Plugin::editor`](nice_plug::prelude::Plugin::editor)
+    /// and kept across window close / re-open.
+    pub struct MultibandEditor {
+        params: Arc<MultibandPluginParams>,
+        band_gr: [Arc<AtomicU32>; NUM_BANDS],
+        input_dbfs: Arc<AtomicU32>,
+        output_dbfs: Arc<AtomicU32>,
+        spectrum: Arc<Vec<AtomicU32>>,
+        /// Host GUI context for parameter edits; `Some` only while the window is open.
+        gui_context: Option<GuiContext>,
+        state: EditorState,
+    }
 
+    /// Build the editor, cloning the lock-free telemetry handles into the app.
+    pub(super) fn create(plugin: &MultibandPlugin) -> Option<EguiEditor<MultibandEditor>> {
+        let app = MultibandEditor {
+            params: plugin.params.clone(),
+            band_gr: plugin.band_gr_db.clone(),
+            input_dbfs: plugin.input_dbfs.clone(),
+            output_dbfs: plugin.output_dbfs.clone(),
+            spectrum: plugin.spectrum.clone(),
+            gui_context: None,
+            state: EditorState { dragging: None },
+        };
         create_egui_editor(
-            plugin.params.editor_state.clone(),
-            EditorState { dragging: None },
-            |_ctx, _state| {},
-            move |ctx, setter, state| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    header(ui, &params, setter);
-                    ui.separator();
-                    spectrum_panel(ui, &params, setter, &spectrum, state);
-                    ui.separator();
-                    band_strip(ui, &params, setter, &band_gr);
-                    ui.separator();
-                    meters(ui, &input_dbfs, &output_dbfs);
-                });
-                // Keep repainting so the meters/spectrum animate without
-                // parameter automation driving the frame.
-                ctx.request_repaint();
-            },
+            plugin.editor_state.clone(),
+            RepaintNotifier::new(),
+            EguiNiceSettings::default(),
+            app,
         )
+    }
+
+    impl NiceEguiApp for MultibandEditor {
+        fn build(
+            &mut self,
+            _egui_ctx: egui::Context,
+            nice_gui_ctx: GuiContext,
+            _frame: &mut nice_plug_egui::Frame,
+        ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
+            self.gui_context = Some(nice_gui_ctx);
+            Ok(())
+        }
+
+        fn editor_closed(&mut self) {
+            self.gui_context = None;
+        }
+
+        fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut nice_plug_egui::Frame) {
+            let Some(gui_context) = self.gui_context.as_ref() else {
+                return;
+            };
+            let setter = &gui_context.param_setter();
+            let params = &self.params;
+            egui::CentralPanel::default().show(ui, |ui| {
+                header(ui, params, setter);
+                ui.separator();
+                spectrum_panel(ui, params, setter, &self.spectrum, &mut self.state);
+                ui.separator();
+                band_strip(ui, params, setter, &self.band_gr);
+                ui.separator();
+                meters(ui, &self.input_dbfs, &self.output_dbfs);
+            });
+            // Keep repainting so the meters/spectrum animate without
+            // parameter automation driving the frame.
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Read a packed-`f32` atomic.

@@ -4,7 +4,7 @@
 //! [`LoudnessMeter`], applies `Start/Stop` and edge-triggered `Reset` in place,
 //! and publishes every block to a lock-free [`MeterBroadcast`].  Because a
 //! meter is analysis-only and nothing reallocates on a parameter change, there
-//! is no off-thread controller — the processor is built once in `initialize`.
+//! is no off-thread controller — the processor is built once in `activate`.
 //!
 //! [`MeterLogger`] is the off-RT side: a worker thread that polls the same
 //! broadcast at a fixed cadence and appends CSV / JSON rows to any [`Write`]
@@ -112,7 +112,7 @@ impl MeterProcessor {
     }
 
     /// Fill a fixed stack buffer of immutable channel references from a
-    /// `nih-plug`-style mutable channel slice and analyse it — no allocation.
+    /// `nice-plug`-style mutable channel slice and analyse it — no allocation.
     ///
     /// **Real-time safe.**
     pub fn process_buffer(&mut self, channels: &mut [&mut [f32]], params: &LoudnessParams) {

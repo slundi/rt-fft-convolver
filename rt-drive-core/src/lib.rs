@@ -4,7 +4,7 @@
 //!
 //! `rt-drive-core` is the **algorithmic core** for `rt-drive` (see
 //! `docs/Roadmap-02-oversampled-drive.md`).  It is framework-agnostic — no
-//! plugin format (`nih-plug`, LV2, CLAP, VST3) leaks into this crate — and is
+//! plugin format (`nice-plug`, LV2, CLAP, VST3) leaks into this crate — and is
 //! reusable by any other nonlinear-effect plugin.
 //!
 //! The signal chain a host plugin assembles from these primitives is:

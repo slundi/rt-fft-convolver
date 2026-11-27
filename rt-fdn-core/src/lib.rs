@@ -5,7 +5,7 @@
 //!
 //! `rt-fdn-core` is the **algorithmic core**: a Feedback Delay Network reverb
 //! with everything the render thread needs and nothing a plugin format needs.
-//! It is framework-agnostic — no `nih-plug` / LV2 / CLAP / VST3 leaks in — and
+//! It is framework-agnostic — no `nice-plug` / LV2 / CLAP / VST3 leaks in — and
 //! reuses the root `rt-fft-convolver` crate only for the shared anti-denormal
 //! helpers (`flush_to_zero`, re-exported [`DenormalGuard`]).
 //!

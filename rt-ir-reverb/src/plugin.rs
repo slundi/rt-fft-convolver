@@ -1,4 +1,4 @@
-//! `nih-plug` wrapper for the reverb (compiled only with the `nih` feature).
+//! `nice-plug` wrapper for the reverb (compiled only with the `nih` feature).
 //!
 //! Thin framework layer over the tested [`engine`](crate::engine): declares the
 //! automatable parameters, routes MIDI + parameter changes into the off-thread
@@ -12,9 +12,14 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use nih_plug::prelude::*;
+use nice_plug::prelude::*;
 #[cfg(feature = "gui")]
-use nih_plug_egui::{EguiState, create_egui_editor, egui, widgets};
+use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize};
+#[cfg(feature = "gui")]
+use nice_plug_egui::{
+    EguiEditor, EguiEditorState, EguiNiceSettings, NiceEguiApp, RepaintNotifier,
+    create_egui_editor, widgets,
+};
 use parking_lot::Mutex as PlMutex;
 use rt_ir_plugin_core::SlotEvent;
 
@@ -98,10 +103,6 @@ struct ReverbPluginParams {
 
     #[persist = "ir_paths"]
     ir_paths: PlMutex<Vec<Option<String>>>,
-
-    #[cfg(feature = "gui")]
-    #[persist = "editor-state"]
-    editor_state: Arc<EguiState>,
 }
 
 impl Default for ReverbPluginParams {
@@ -198,8 +199,6 @@ impl Default for ReverbPluginParams {
                 .with_value_to_string(formatters::v2s_bool_bypass()),
             slots: core::array::from_fn(|_| SlotParams::default()),
             ir_paths: PlMutex::new(vec![None; NUM_SLOTS]),
-            #[cfg(feature = "gui")]
-            editor_state: EguiState::from_size(720, 380),
         }
     }
 }
@@ -240,6 +239,11 @@ pub struct ReverbPlugin {
     /// Bumped on each recognised MIDI event so the editor LED can blink.
     #[cfg(feature = "gui")]
     midi_counter: Arc<AtomicU32>,
+
+    /// Editor window size / open flag.  Not persisted: nice-plug leaves the
+    /// window size to the host.
+    #[cfg(feature = "gui")]
+    editor_state: Arc<EguiEditorState>,
 }
 
 impl Default for ReverbPlugin {
@@ -256,6 +260,8 @@ impl Default for ReverbPlugin {
             waveforms: Arc::new(Mutex::new(vec![None; NUM_SLOTS])),
             #[cfg(feature = "gui")]
             midi_counter: Arc::new(AtomicU32::new(0)),
+            #[cfg(feature = "gui")]
+            editor_state: EguiEditorState::from_size(EDITOR_SIZE, 1.0),
         }
     }
 }
@@ -287,6 +293,163 @@ fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
     egui::Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
+/// Initial editor window size, in logical pixels.
+#[cfg(feature = "gui")]
+const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(720.0, 380.0);
+
+/// The egui editor: the handles shared with the audio thread plus the
+/// display state.  Created once in [`Plugin::editor`] and kept across window
+/// close / re-open.
+#[cfg(feature = "gui")]
+pub struct ReverbEditor {
+    params: Arc<ReverbPluginParams>,
+    waveforms: Arc<Mutex<Vec<Option<WaveformSummary>>>>,
+    midi_counter: Arc<AtomicU32>,
+    executor: AsyncExecutor<ReverbPlugin>,
+    /// Host GUI context for parameter edits; `Some` only while the window is open.
+    gui_context: Option<GuiContext>,
+    state: ReverbEditorState,
+}
+
+#[cfg(feature = "gui")]
+impl NiceEguiApp for ReverbEditor {
+    fn build(
+        &mut self,
+        _egui_ctx: egui::Context,
+        nice_gui_ctx: GuiContext,
+        _frame: &mut nice_plug_egui::Frame,
+    ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
+        self.gui_context = Some(nice_gui_ctx);
+        Ok(())
+    }
+
+    fn editor_closed(&mut self) {
+        self.gui_context = None;
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut nice_plug_egui::Frame) {
+        use egui::{Color32, Sense, Stroke, pos2, vec2};
+
+        // Teal accent (docs/UI-lv2.md § reverb visual identity).
+        const ACCENT: Color32 = Color32::from_rgb(0x3a, 0xa3, 0xb5);
+        const PANEL: Color32 = Color32::from_rgb(0x1a, 0x1e, 0x24);
+
+        let Some(gui_context) = self.gui_context.as_ref() else {
+            return;
+        };
+        let setter = &gui_context.param_setter();
+        let state = &mut self.state;
+        let params = &self.params;
+        let waveforms = &self.waveforms;
+        let midi_counter = &self.midi_counter;
+        let executor = &self.executor;
+
+        // Drive the MIDI LED from the shared event counter.
+        let count = midi_counter.load(Ordering::Relaxed);
+        if count != state.last_midi {
+            state.last_midi = count;
+            state.midi.trigger(true);
+        }
+        state.midi.decay(0.08);
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            // ── Header: name · MIDI LED · bypass ──────────────────
+            ui.horizontal(|ui| {
+                ui.heading("RT IR Reverb");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
+                    let (led, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    let base = match state.midi.status() {
+                        MidiStatus::Recognised => Color32::from_rgb(0x4e, 0xc3, 0x6a),
+                        MidiStatus::Unrecognised => Color32::from_rgb(0xd9, 0x4a, 0x4a),
+                        MidiStatus::Idle => Color32::from_gray(0x30),
+                    };
+                    let col = lerp_color(Color32::from_gray(0x30), base, state.midi.level());
+                    ui.painter().circle_filled(led.center(), 6.0, col);
+                    ui.label("MIDI");
+                });
+            });
+            ui.separator();
+
+            // ── Slot rack: 8 pads ─────────────────────────────────
+            let current = params.current_slot.value();
+            let mut pad_rects = [egui::Rect::NOTHING; NUM_SLOTS];
+            ui.horizontal(|ui| {
+                for (i, rect) in pad_rects.iter_mut().enumerate() {
+                    let loaded = params.ir_paths.lock()[i].is_some();
+                    let enabled = params.slots[i].enabled.value();
+                    let st = pad_state(loaded, enabled, i as i32 == current);
+                    let resp = ui.add_sized(
+                        vec2(56.0, 44.0),
+                        egui::Button::new(format!("{}", i + 1)).fill(pad_fill(st, ACCENT)),
+                    );
+                    *rect = resp.rect;
+                    if resp.clicked() {
+                        setter.begin_set_parameter(&params.current_slot);
+                        setter.set_parameter(&params.current_slot, i as i32);
+                        setter.end_set_parameter(&params.current_slot);
+                    }
+                }
+            });
+
+            // ── Drag-and-drop a file onto a pad → load that slot ──
+            let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
+            if !dropped.is_empty()
+                && let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos())
+                && let Some(slot) = pad_rects.iter().position(|r| r.contains(pos))
+            {
+                for f in dropped {
+                    let path = f.path().to_path_buf();
+                    params.ir_paths.lock()[slot] = Some(path.to_string_lossy().into_owned());
+                    executor.execute_background(ReverbTask::Load { slot, path });
+                    setter.begin_set_parameter(&params.current_slot);
+                    setter.set_parameter(&params.current_slot, slot as i32);
+                    setter.end_set_parameter(&params.current_slot);
+                }
+            }
+
+            // ── Waveform preview of the active slot ───────────────
+            let (frame, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
+            ui.painter().rect_filled(frame, 2.0, PANEL);
+            if let Some(Some(w)) = waveforms.lock().unwrap().get(current as usize) {
+                let n = w.peaks.len().max(1);
+                let cy = frame.center().y;
+                let half = frame.height() * 0.5;
+                for (k, &(lo, hi)) in w.peaks.iter().enumerate() {
+                    let x = frame.left() + frame.width() * (k as f32 / n as f32);
+                    ui.painter().line_segment(
+                        [pos2(x, cy - hi * half), pos2(x, cy - lo * half)],
+                        Stroke::new(1.0, ACCENT),
+                    );
+                }
+            }
+            ui.separator();
+
+            // ── Global controls ───────────────────────────────────
+            egui::Grid::new("reverb-controls").show(ui, |ui| {
+                for (label, add) in [
+                    ("Pre-Delay", &params.predelay_ms),
+                    ("Low Cut", &params.low_cut),
+                    ("High Cut", &params.high_cut),
+                    ("Width", &params.width),
+                    ("Crossfade", &params.crossfade_ms),
+                    ("Dry", &params.dry_db),
+                    ("Wet", &params.wet_db),
+                    ("IR Length", &params.ir_length),
+                ] {
+                    ui.label(label);
+                    ui.add(widgets::ParamSlider::for_param(add, setter));
+                    ui.end_row();
+                }
+                ui.label("IR Reverse");
+                ui.add(widgets::ParamSlider::for_param(&params.ir_reverse, setter));
+                ui.end_row();
+            });
+        });
+    }
+}
+
 impl Plugin for ReverbPlugin {
     const NAME: &'static str = "RT IR Reverb";
     const VENDOR: &'static str = "Sébastien Lundi";
@@ -304,6 +467,10 @@ impl Plugin for ReverbPlugin {
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
+    #[cfg(feature = "gui")]
+    type Editor = EguiEditor<ReverbEditor>;
+    #[cfg(not(feature = "gui"))]
+    type Editor = ();
     type SysExMessage = ();
     type BackgroundTask = ReverbTask;
 
@@ -312,130 +479,20 @@ impl Plugin for ReverbPlugin {
     }
 
     #[cfg(feature = "gui")]
-    fn editor(&mut self, async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        use egui::{Color32, Sense, Stroke, pos2, vec2};
-
-        // Teal accent (docs/UI-lv2.md § reverb visual identity).
-        const ACCENT: Color32 = Color32::from_rgb(0x3a, 0xa3, 0xb5);
-        const PANEL: Color32 = Color32::from_rgb(0x1a, 0x1e, 0x24);
-
-        let params = self.params.clone();
-        let waveforms = self.waveforms.clone();
-        let midi_counter = self.midi_counter.clone();
-        let executor = async_executor;
-
+    fn editor(&mut self, async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        let app = ReverbEditor {
+            params: self.params.clone(),
+            waveforms: self.waveforms.clone(),
+            midi_counter: self.midi_counter.clone(),
+            executor: async_executor,
+            gui_context: None,
+            state: ReverbEditorState::default(),
+        };
         create_egui_editor(
-            self.params.editor_state.clone(),
-            ReverbEditorState::default(),
-            |_ctx, _state| {},
-            move |ctx, setter, state| {
-                // Drive the MIDI LED from the shared event counter.
-                let count = midi_counter.load(Ordering::Relaxed);
-                if count != state.last_midi {
-                    state.last_midi = count;
-                    state.midi.trigger(true);
-                }
-                state.midi.decay(0.08);
-
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    // ── Header: name · MIDI LED · bypass ──────────────────
-                    ui.horizontal(|ui| {
-                        ui.heading("RT IR Reverb");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
-                            let (led, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                            let base = match state.midi.status() {
-                                MidiStatus::Recognised => Color32::from_rgb(0x4e, 0xc3, 0x6a),
-                                MidiStatus::Unrecognised => Color32::from_rgb(0xd9, 0x4a, 0x4a),
-                                MidiStatus::Idle => Color32::from_gray(0x30),
-                            };
-                            let col =
-                                lerp_color(Color32::from_gray(0x30), base, state.midi.level());
-                            ui.painter().circle_filled(led.center(), 6.0, col);
-                            ui.label("MIDI");
-                        });
-                    });
-                    ui.separator();
-
-                    // ── Slot rack: 8 pads ─────────────────────────────────
-                    let current = params.current_slot.value();
-                    let mut pad_rects = [egui::Rect::NOTHING; NUM_SLOTS];
-                    ui.horizontal(|ui| {
-                        for (i, rect) in pad_rects.iter_mut().enumerate() {
-                            let loaded = params.ir_paths.lock()[i].is_some();
-                            let enabled = params.slots[i].enabled.value();
-                            let st = pad_state(loaded, enabled, i as i32 == current);
-                            let resp = ui.add_sized(
-                                vec2(56.0, 44.0),
-                                egui::Button::new(format!("{}", i + 1)).fill(pad_fill(st, ACCENT)),
-                            );
-                            *rect = resp.rect;
-                            if resp.clicked() {
-                                setter.begin_set_parameter(&params.current_slot);
-                                setter.set_parameter(&params.current_slot, i as i32);
-                                setter.end_set_parameter(&params.current_slot);
-                            }
-                        }
-                    });
-
-                    // ── Drag-and-drop a file onto a pad → load that slot ──
-                    let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-                    if !dropped.is_empty()
-                        && let Some(pos) = ctx.input(|i| i.pointer.hover_pos())
-                        && let Some(slot) = pad_rects.iter().position(|r| r.contains(pos))
-                    {
-                        for f in dropped {
-                            if let Some(path) = f.path {
-                                params.ir_paths.lock()[slot] =
-                                    Some(path.to_string_lossy().into_owned());
-                                executor.execute_background(ReverbTask::Load { slot, path });
-                                setter.begin_set_parameter(&params.current_slot);
-                                setter.set_parameter(&params.current_slot, slot as i32);
-                                setter.end_set_parameter(&params.current_slot);
-                            }
-                        }
-                    }
-
-                    // ── Waveform preview of the active slot ───────────────
-                    let (frame, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
-                    ui.painter().rect_filled(frame, 2.0, PANEL);
-                    if let Some(Some(w)) = waveforms.lock().unwrap().get(current as usize) {
-                        let n = w.peaks.len().max(1);
-                        let cy = frame.center().y;
-                        let half = frame.height() * 0.5;
-                        for (k, &(lo, hi)) in w.peaks.iter().enumerate() {
-                            let x = frame.left() + frame.width() * (k as f32 / n as f32);
-                            ui.painter().line_segment(
-                                [pos2(x, cy - hi * half), pos2(x, cy - lo * half)],
-                                Stroke::new(1.0, ACCENT),
-                            );
-                        }
-                    }
-                    ui.separator();
-
-                    // ── Global controls ───────────────────────────────────
-                    egui::Grid::new("reverb-controls").show(ui, |ui| {
-                        for (label, add) in [
-                            ("Pre-Delay", &params.predelay_ms),
-                            ("Low Cut", &params.low_cut),
-                            ("High Cut", &params.high_cut),
-                            ("Width", &params.width),
-                            ("Crossfade", &params.crossfade_ms),
-                            ("Dry", &params.dry_db),
-                            ("Wet", &params.wet_db),
-                            ("IR Length", &params.ir_length),
-                        ] {
-                            ui.label(label);
-                            ui.add(widgets::ParamSlider::for_param(add, setter));
-                            ui.end_row();
-                        }
-                        ui.label("IR Reverse");
-                        ui.add(widgets::ParamSlider::for_param(&params.ir_reverse, setter));
-                        ui.end_row();
-                    });
-                });
-            },
+            self.editor_state.clone(),
+            RepaintNotifier::new(),
+            EguiNiceSettings::default(),
+            app,
         )
     }
 
@@ -451,7 +508,7 @@ impl Plugin for ReverbPlugin {
             match task {
                 ReverbTask::Load { slot, path } => {
                     if let Err(e) = ctrl.load_slot_from_path(slot, &path) {
-                        nih_error!("failed to load IR into slot {slot}: {e}");
+                        nice_error!("failed to load IR into slot {slot}: {e}");
                     }
                     ctrl.activate(slot);
                     #[cfg(feature = "gui")]
@@ -470,11 +527,11 @@ impl Plugin for ReverbPlugin {
         })
     }
 
-    fn initialize(
+    fn activate(
         &mut self,
         _audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        context: &mut impl InitContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         let sample_rate = buffer_config.sample_rate as u32;
         let snapshot = self.params.snapshot();
@@ -486,7 +543,7 @@ impl Plugin for ReverbPlugin {
                 if let Some(path) = path
                     && let Err(e) = controller.load_slot_from_path(slot, path)
                 {
-                    nih_error!("failed to restore IR for slot {slot}: {e}");
+                    nice_error!("failed to restore IR for slot {slot}: {e}");
                 }
             }
         }
@@ -604,5 +661,5 @@ impl Vst3Plugin for ReverbPlugin {
         &[Vst3SubCategory::Fx, Vst3SubCategory::Reverb];
 }
 
-nih_export_clap!(ReverbPlugin);
-nih_export_vst3!(ReverbPlugin);
+nice_export_clap!(ReverbPlugin);
+nice_export_vst3!(ReverbPlugin);

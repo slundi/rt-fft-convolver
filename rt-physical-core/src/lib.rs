@@ -5,7 +5,7 @@
 //!
 //! `rt-physical-core` is the **model core**: everything the render thread needs
 //! to synthesise plucked strings and struck/metallic tones, and nothing a
-//! plugin format needs.  It is framework-agnostic — no `nih-plug` / LV2 / CLAP
+//! plugin format needs.  It is framework-agnostic — no `nice-plug` / LV2 / CLAP
 //! / VST3 leaks in — and reuses the root `rt-fft-convolver` crate only for the
 //! shared anti-denormal helpers (`flush_to_zero`, re-exported [`DenormalGuard`]).
 //!

@@ -1,5 +1,5 @@
 //! End-to-end integration tests for the `rt-multiband` plugin engine
-//! (Roadmap-11 Phase 4), driving [`MultibandProcessor`] the way the `nih-plug`
+//! (Roadmap-11 Phase 4), driving [`MultibandProcessor`] the way the `nice-plug`
 //! wrapper does: build once, then render blocks with a parameter snapshot.
 
 use rt_multiband::{BandModeChoice, MultibandParams, MultibandProcessor, StereoLinkChoice};

@@ -119,7 +119,7 @@ impl CabController {
     /// Load and resample a WAV file into `index` (at the host sample rate).
     ///
     /// Out-of-range indices are ignored.  **Does file I/O and allocates** —
-    /// off the audio thread (e.g. a `nih-plug` background task).
+    /// off the audio thread (e.g. a `nice-plug` background task).
     ///
     /// # Errors
     ///

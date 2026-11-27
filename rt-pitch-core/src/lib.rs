@@ -4,7 +4,7 @@
 //!
 //! `rt-pitch-core` is the **algorithmic core** for `rt-pitch` (see
 //! `docs/Roadmap-03-pitch-shift.md`).  It is framework-agnostic — no plugin
-//! format (`nih-plug`, LV2, CLAP, VST3) leaks into this crate — and builds on
+//! format (`nice-plug`, LV2, CLAP, VST3) leaks into this crate — and builds on
 //! the shared real-time primitives re-exported from the root `rt-fft-convolver`
 //! crate (`Ring`, `FftHandler`, `DenormalGuard`).
 //!

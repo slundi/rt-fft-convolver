@@ -1,4 +1,4 @@
-//! `nih-plug` wrapper for `rt-adaptive` (compiled only with the `nih` feature).
+//! `nice-plug` wrapper for `rt-adaptive` (compiled only with the `nih` feature).
 //!
 //! A thin framework layer over the tested, framework-agnostic
 //! [`engine`](crate::engine): it declares the automatable parameters, routes the
@@ -17,13 +17,13 @@
 //! # MIDI / footswitch
 //!
 //! `Freeze` and `Reset` are exposed as automatable `BoolParam`s; a host binds a
-//! footswitch CC to them via MIDI learn (the idiomatic `nih-plug` path), so no
+//! footswitch CC to them via MIDI learn (the idiomatic `nice-plug` path), so no
 //! plugin-side MIDI handling is needed.
 //!
 //! # Threading
 //!
 //! The [`AdaptiveController`](crate::engine::AdaptiveController) lives behind a
-//! `Mutex` shared with the `nih-plug` background-task executor; rebuilding the
+//! `Mutex` shared with the `nice-plug` background-task executor; rebuilding the
 //! echo bank (which reallocates the tap vectors) happens there, never on the
 //! audio thread.
 
@@ -31,9 +31,14 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nih_plug::prelude::*;
+use nice_plug::prelude::*;
 #[cfg(feature = "gui")]
-use nih_plug_egui::{EguiState, create_egui_editor, egui, widgets};
+use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize};
+#[cfg(feature = "gui")]
+use nice_plug_egui::{
+    EguiEditor, EguiEditorState, EguiNiceSettings, NiceEguiApp, RepaintNotifier,
+    create_egui_editor, widgets,
+};
 
 use crate::engine::{AdaptiveController, AdaptiveProcessor};
 use crate::params::{
@@ -54,7 +59,7 @@ pub enum AdaptiveTask {
     ApplyStructural(AdaptiveParams),
 }
 
-/// `nih-plug` mode enum, mirroring [`Mode`].
+/// `nice-plug` mode enum, mirroring [`Mode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 enum ModeParam {
     #[name = "Feedback Suppressor"]
@@ -75,7 +80,7 @@ impl ModeParam {
     }
 }
 
-/// `nih-plug` filter-length enum, mirroring [`FilterLength`].
+/// `nice-plug` filter-length enum, mirroring [`FilterLength`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 enum FilterLengthParam {
     #[name = "256"]
@@ -142,10 +147,6 @@ struct AdaptivePluginParams {
     output_gain_db: FloatParam,
     #[id = "byp"]
     bypass: BoolParam,
-
-    #[cfg(feature = "gui")]
-    #[persist = "editor-state"]
-    editor_state: Arc<EguiState>,
 }
 
 impl Default for AdaptivePluginParams {
@@ -236,8 +237,6 @@ impl Default for AdaptivePluginParams {
             .with_unit(" dB"),
             bypass: BoolParam::new("Bypass", false)
                 .with_value_to_string(formatters::v2s_bool_bypass()),
-            #[cfg(feature = "gui")]
-            editor_state: EguiState::from_size(560, 600),
         }
     }
 }
@@ -269,9 +268,9 @@ impl AdaptivePluginParams {
 /// The adaptive-filter plugin instance.
 pub struct AdaptivePlugin {
     params: Arc<AdaptivePluginParams>,
-    /// Shared with the background-task executor; built in `initialize`.
+    /// Shared with the background-task executor; built in `activate`.
     controller: Arc<Mutex<Option<AdaptiveController>>>,
-    /// Audio-thread renderer; built in `initialize`.
+    /// Audio-thread renderer; built in `activate`.
     processor: Option<AdaptiveProcessor>,
     /// Change detection so we only rebuild on an actual filter-length move.
     last_length: FilterLengthParam,
@@ -302,6 +301,11 @@ pub struct AdaptivePlugin {
     probe_freqs: Vec<f32>,
     #[cfg(feature = "gui")]
     probe_ages: Vec<u64>,
+
+    /// Editor window size / open flag.  Not persisted: nice-plug leaves the
+    /// window size to the host.
+    #[cfg(feature = "gui")]
+    editor_state: Arc<EguiEditorState>,
 }
 
 impl Default for AdaptivePlugin {
@@ -331,11 +335,13 @@ impl Default for AdaptivePlugin {
             probe_freqs: vec![0.0; MAX_NOTCHES],
             #[cfg(feature = "gui")]
             probe_ages: vec![0; MAX_NOTCHES],
+            #[cfg(feature = "gui")]
+            editor_state: EguiEditorState::from_size(EDITOR_SIZE, 1.0),
         }
     }
 }
 
-/// Per-frame editor state owned by the egui closure.
+/// Per-frame editor state owned by the egui app.
 #[cfg(feature = "gui")]
 struct AdaptiveEditorState {
     /// Detection LED (pulses when a new notch is placed).
@@ -411,6 +417,196 @@ fn draw_spectrum(ui: &mut egui::Ui, heights: &[f32], notch_freqs: &[f32]) {
     }
 }
 
+/// Initial editor window size, in logical pixels.
+#[cfg(feature = "gui")]
+const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(560.0, 600.0);
+
+/// The egui editor: the handles shared with the audio thread plus the
+/// display state.  Created once in [`Plugin::editor`] and kept across window
+/// close / re-open.
+#[cfg(feature = "gui")]
+pub struct AdaptiveEditor {
+    params: Arc<AdaptivePluginParams>,
+    feedback_events: Arc<AtomicU64>,
+    active_notches: Arc<AtomicU32>,
+    tracked_hum_hz: Arc<AtomicU32>,
+    sample_rate_hz: Arc<AtomicU32>,
+    spectrum: Arc<Vec<AtomicU32>>,
+    notch_freqs: Arc<Vec<AtomicU32>>,
+    notch_ages: Arc<Vec<AtomicU32>>,
+    /// Host GUI context for parameter edits; `Some` only while the window is open.
+    gui_context: Option<GuiContext>,
+    state: AdaptiveEditorState,
+}
+
+#[cfg(feature = "gui")]
+impl NiceEguiApp for AdaptiveEditor {
+    fn build(
+        &mut self,
+        _egui_ctx: egui::Context,
+        nice_gui_ctx: GuiContext,
+        _frame: &mut nice_plug_egui::Frame,
+    ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
+        self.gui_context = Some(nice_gui_ctx);
+        Ok(())
+    }
+
+    fn editor_closed(&mut self) {
+        self.gui_context = None;
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut nice_plug_egui::Frame) {
+        let Some(gui_context) = self.gui_context.as_ref() else {
+            return;
+        };
+        let setter = &gui_context.param_setter();
+        let state = &mut self.state;
+        let params = &self.params;
+        let feedback_events = &self.feedback_events;
+        let active_notches = &self.active_notches;
+        let tracked_hum_hz = &self.tracked_hum_hz;
+        let sample_rate_hz = &self.sample_rate_hz;
+        let spectrum = &self.spectrum;
+        let notch_freqs = &self.notch_freqs;
+        let notch_ages = &self.notch_ages;
+
+        // Pulse the LED when the notch-placement counter advances.
+        let events = feedback_events.load(Ordering::Relaxed);
+        if events > state.last_events {
+            state.led.trigger(true);
+        }
+        state.last_events = events;
+        state.led.decay(0.08);
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            // ── Header: name + detection LED + bypass ──
+            ui.horizontal(|ui| {
+                ui.heading("RT Adaptive");
+                draw_led(ui, &state.led);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
+                });
+            });
+            ui.separator();
+
+            // ── Mode selector ──
+            ui.horizontal(|ui| {
+                ui.label("Mode");
+                ui.add(widgets::ParamSlider::for_param(&params.mode, setter));
+            });
+
+            let control = |ui: &mut egui::Ui, label: &str, add: &dyn Fn(&mut egui::Ui)| {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    add(ui);
+                });
+            };
+
+            match params.mode.value() {
+                ModeParam::Feedback => {
+                    // Spectrum + active-notch markers.
+                    let magnitude: Vec<f32> = spectrum
+                        .iter()
+                        .map(|slot| f32::from_bits(slot.load(Ordering::Relaxed)))
+                        .collect();
+                    let freqs: Vec<f32> = notch_freqs
+                        .iter()
+                        .map(|slot| f32::from_bits(slot.load(Ordering::Relaxed)))
+                        .collect();
+                    draw_spectrum(ui, &spectral_heights(&magnitude, -60.0), &freqs);
+
+                    control(ui, "Sensitivity", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(&params.sensitivity, setter));
+                    });
+                    control(ui, "Max Notches", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(&params.max_notches, setter));
+                    });
+                    control(ui, "Notch Q", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(&params.notch_q, setter));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(widgets::ParamSlider::for_param(&params.auto, setter));
+                        ui.add(widgets::ParamSlider::for_param(&params.freeze, setter));
+                        ui.add(widgets::ParamSlider::for_param(&params.reset, setter));
+                    });
+
+                    // ── Notch inventory ──
+                    ui.separator();
+                    let count = active_notches.load(Ordering::Relaxed);
+                    ui.monospace(format!("Notches: {count}"));
+                    let rate = f32::from_bits(sample_rate_hz.load(Ordering::Relaxed));
+                    let ages: Vec<u64> = notch_ages
+                        .iter()
+                        .map(|slot| slot.load(Ordering::Relaxed) as u64)
+                        .collect();
+                    for (freq, age) in freqs.iter().zip(ages.iter()).filter(|(f, _)| **f > 0.0) {
+                        ui.monospace(format!(
+                            "  {} · {} · {}",
+                            format_hz(*freq),
+                            format_q(params.notch_q.value()),
+                            format_age(*age, rate),
+                        ));
+                    }
+                }
+                ModeParam::Hum => {
+                    control(ui, "Fundamental", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(
+                            &params.hum_fundamental_hz,
+                            setter,
+                        ));
+                    });
+                    control(ui, "Harmonics", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(
+                            &params.hum_harmonics,
+                            setter,
+                        ));
+                    });
+                    control(ui, "Q", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(&params.hum_q, setter));
+                    });
+                    ui.add(widgets::ParamSlider::for_param(
+                        &params.hum_adaptive,
+                        setter,
+                    ));
+                    if params.hum_adaptive.value() {
+                        let hz = f32::from_bits(tracked_hum_hz.load(Ordering::Relaxed));
+                        ui.monospace(format!("Tracked: {}", format_hz(hz)));
+                    }
+                }
+                ModeParam::Echo => {
+                    control(ui, "Filter Length", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(
+                            &params.filter_length,
+                            setter,
+                        ));
+                    });
+                    control(ui, "Convergence", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(&params.convergence, setter));
+                    });
+                    control(ui, "Double-Talk", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(
+                            &params.double_talk_db,
+                            setter,
+                        ));
+                    });
+                }
+            }
+
+            // ── Global ──
+            ui.separator();
+            control(ui, "Output", &|ui| {
+                ui.add(widgets::ParamSlider::for_param(
+                    &params.output_gain_db,
+                    setter,
+                ));
+            });
+
+            // Keep animating even without host automation.
+            ui.ctx().request_repaint();
+        });
+    }
+}
+
 impl Plugin for AdaptivePlugin {
     const NAME: &'static str = "RT Adaptive";
     const VENDOR: &'static str = "Sébastien Lundi";
@@ -438,6 +634,10 @@ impl Plugin for AdaptivePlugin {
     const MIDI_INPUT: MidiConfig = MidiConfig::None;
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
+    #[cfg(feature = "gui")]
+    type Editor = EguiEditor<AdaptiveEditor>;
+    #[cfg(not(feature = "gui"))]
+    type Editor = ();
     type SysExMessage = ();
     type BackgroundTask = AdaptiveTask;
 
@@ -446,167 +646,24 @@ impl Plugin for AdaptivePlugin {
     }
 
     #[cfg(feature = "gui")]
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        let params = self.params.clone();
-        let feedback_events = self.feedback_events.clone();
-        let active_notches = self.active_notches.clone();
-        let tracked_hum_hz = self.tracked_hum_hz.clone();
-        let sample_rate_hz = self.sample_rate_hz.clone();
-        let spectrum = self.spectrum.clone();
-        let notch_freqs = self.notch_freqs.clone();
-        let notch_ages = self.notch_ages.clone();
-
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        let app = AdaptiveEditor {
+            params: self.params.clone(),
+            feedback_events: self.feedback_events.clone(),
+            active_notches: self.active_notches.clone(),
+            tracked_hum_hz: self.tracked_hum_hz.clone(),
+            sample_rate_hz: self.sample_rate_hz.clone(),
+            spectrum: self.spectrum.clone(),
+            notch_freqs: self.notch_freqs.clone(),
+            notch_ages: self.notch_ages.clone(),
+            gui_context: None,
+            state: AdaptiveEditorState::new(),
+        };
         create_egui_editor(
-            self.params.editor_state.clone(),
-            AdaptiveEditorState::new(),
-            |_ctx, _state| {},
-            move |ctx, setter, state| {
-                // Pulse the LED when the notch-placement counter advances.
-                let events = feedback_events.load(Ordering::Relaxed);
-                if events > state.last_events {
-                    state.led.trigger(true);
-                }
-                state.last_events = events;
-                state.led.decay(0.08);
-
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    // ── Header: name + detection LED + bypass ──
-                    ui.horizontal(|ui| {
-                        ui.heading("RT Adaptive");
-                        draw_led(ui, &state.led);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
-                        });
-                    });
-                    ui.separator();
-
-                    // ── Mode selector ──
-                    ui.horizontal(|ui| {
-                        ui.label("Mode");
-                        ui.add(widgets::ParamSlider::for_param(&params.mode, setter));
-                    });
-
-                    let control = |ui: &mut egui::Ui, label: &str, add: &dyn Fn(&mut egui::Ui)| {
-                        ui.horizontal(|ui| {
-                            ui.label(label);
-                            add(ui);
-                        });
-                    };
-
-                    match params.mode.value() {
-                        ModeParam::Feedback => {
-                            // Spectrum + active-notch markers.
-                            let magnitude: Vec<f32> = spectrum
-                                .iter()
-                                .map(|slot| f32::from_bits(slot.load(Ordering::Relaxed)))
-                                .collect();
-                            let freqs: Vec<f32> = notch_freqs
-                                .iter()
-                                .map(|slot| f32::from_bits(slot.load(Ordering::Relaxed)))
-                                .collect();
-                            draw_spectrum(ui, &spectral_heights(&magnitude, -60.0), &freqs);
-
-                            control(ui, "Sensitivity", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(
-                                    &params.sensitivity,
-                                    setter,
-                                ));
-                            });
-                            control(ui, "Max Notches", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(
-                                    &params.max_notches,
-                                    setter,
-                                ));
-                            });
-                            control(ui, "Notch Q", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(&params.notch_q, setter));
-                            });
-                            ui.horizontal(|ui| {
-                                ui.add(widgets::ParamSlider::for_param(&params.auto, setter));
-                                ui.add(widgets::ParamSlider::for_param(&params.freeze, setter));
-                                ui.add(widgets::ParamSlider::for_param(&params.reset, setter));
-                            });
-
-                            // ── Notch inventory ──
-                            ui.separator();
-                            let count = active_notches.load(Ordering::Relaxed);
-                            ui.monospace(format!("Notches: {count}"));
-                            let rate = f32::from_bits(sample_rate_hz.load(Ordering::Relaxed));
-                            let ages: Vec<u64> = notch_ages
-                                .iter()
-                                .map(|slot| slot.load(Ordering::Relaxed) as u64)
-                                .collect();
-                            for (freq, age) in
-                                freqs.iter().zip(ages.iter()).filter(|(f, _)| **f > 0.0)
-                            {
-                                ui.monospace(format!(
-                                    "  {} · {} · {}",
-                                    format_hz(*freq),
-                                    format_q(params.notch_q.value()),
-                                    format_age(*age, rate),
-                                ));
-                            }
-                        }
-                        ModeParam::Hum => {
-                            control(ui, "Fundamental", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(
-                                    &params.hum_fundamental_hz,
-                                    setter,
-                                ));
-                            });
-                            control(ui, "Harmonics", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(
-                                    &params.hum_harmonics,
-                                    setter,
-                                ));
-                            });
-                            control(ui, "Q", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(&params.hum_q, setter));
-                            });
-                            ui.add(widgets::ParamSlider::for_param(
-                                &params.hum_adaptive,
-                                setter,
-                            ));
-                            if params.hum_adaptive.value() {
-                                let hz = f32::from_bits(tracked_hum_hz.load(Ordering::Relaxed));
-                                ui.monospace(format!("Tracked: {}", format_hz(hz)));
-                            }
-                        }
-                        ModeParam::Echo => {
-                            control(ui, "Filter Length", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(
-                                    &params.filter_length,
-                                    setter,
-                                ));
-                            });
-                            control(ui, "Convergence", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(
-                                    &params.convergence,
-                                    setter,
-                                ));
-                            });
-                            control(ui, "Double-Talk", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(
-                                    &params.double_talk_db,
-                                    setter,
-                                ));
-                            });
-                        }
-                    }
-
-                    // ── Global ──
-                    ui.separator();
-                    control(ui, "Output", &|ui| {
-                        ui.add(widgets::ParamSlider::for_param(
-                            &params.output_gain_db,
-                            setter,
-                        ));
-                    });
-
-                    // Keep animating even without host automation.
-                    ctx.request_repaint();
-                });
-            },
+            self.editor_state.clone(),
+            RepaintNotifier::new(),
+            EguiNiceSettings::default(),
+            app,
         )
     }
 
@@ -625,11 +682,11 @@ impl Plugin for AdaptivePlugin {
         })
     }
 
-    fn initialize(
+    fn activate(
         &mut self,
         audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        context: &mut impl InitContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         let sample_rate = buffer_config.sample_rate;
         let max_block = (buffer_config.max_buffer_size as usize).max(1);
@@ -697,7 +754,7 @@ impl Plugin for AdaptivePlugin {
             // Refresh the spectrum + notch snapshots only while the editor is
             // open (the display probes are otherwise never paid for).
             #[cfg(feature = "gui")]
-            if self.params.editor_state.is_open() {
+            if self.editor_state.is_open() {
                 processor.probe_spectrum(&mut self.probe_spectrum);
                 processor.copy_notches(&mut self.probe_freqs, &mut self.probe_ages);
                 for (slot, &value) in self.spectrum.iter().zip(&self.probe_spectrum) {
@@ -737,5 +794,5 @@ impl Vst3Plugin for AdaptivePlugin {
         &[Vst3SubCategory::Fx, Vst3SubCategory::Restoration];
 }
 
-nih_export_clap!(AdaptivePlugin);
-nih_export_vst3!(AdaptivePlugin);
+nice_export_clap!(AdaptivePlugin);
+nice_export_vst3!(AdaptivePlugin);

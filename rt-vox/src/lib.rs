@@ -4,7 +4,7 @@
 //! # Layout
 //!
 //! Following the sibling `rt-pitch` / `rt-limiter` convention, the DSP is
-//! **framework-agnostic** and fully unit-testable; the `nih-plug` wrapper is an
+//! **framework-agnostic** and fully unit-testable; the `nice-plug` wrapper is an
 //! optional thin layer:
 //!
 //! - [`params`] — the [`VoxParams`](params::VoxParams) model with the Phase-2
@@ -18,9 +18,9 @@
 //! - [`ui`] — pure, `egui`-free editor logic (note-name / latency formatting,
 //!   spectral-display normalisation, voice-grid cell labels), unit-testable
 //!   without the plugin framework.
-//! - `plugin` — the actual `nih-plug` `Plugin` implementation, compiled only
+//! - `plugin` — the actual `nice-plug` `Plugin` implementation, compiled only
 //!   with the **`nih`** feature (`cargo build -p rt-vox --features nih`).  The
-//!   `nih-plug-egui` editor (Phase 3) is behind the **`gui`** feature.  Kept off
+//!   `nice-plug-egui` editor (Phase 3) is behind the **`gui`** feature.  Kept off
 //!   the default build so `cargo test` / `clippy` stay fast and offline.
 
 pub mod engine;

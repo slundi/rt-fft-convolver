@@ -2,7 +2,7 @@
 //!
 //! [`NeuralAmpParams`] mirrors the Phase-2 control list from
 //! `docs/Roadmap-01-neural-amp.md` as a simple `Copy` struct with documented
-//! ranges and defaults.  Keeping the model free of `nih-plug` (which lives
+//! ranges and defaults.  Keeping the model free of `nice-plug` (which lives
 //! behind the `nih` feature) lets us unit-test ranges and clamping without
 //! pulling in the plugin framework.
 //!

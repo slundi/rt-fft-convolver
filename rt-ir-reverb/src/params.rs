@@ -1,6 +1,6 @@
 //! Plain, framework-agnostic parameter model for the reverb plugin.
 //!
-//! Mirrors the roadmap's Phase-2 control list.  The `nih-plug` wrapper maps its
+//! Mirrors the roadmap's Phase-2 control list.  The `nice-plug` wrapper maps its
 //! automatable parameters onto these fields; keeping the model framework-free
 //! lets us unit-test ranges, clamping, and presets without the plugin runtime.
 

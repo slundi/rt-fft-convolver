@@ -3,7 +3,7 @@
 //! # Layout
 //!
 //! Following the sibling `rt-drive` / `rt-neural-amp` convention, the DSP is
-//! **framework-agnostic** and fully unit-testable; the `nih-plug` wrapper is an
+//! **framework-agnostic** and fully unit-testable; the `nice-plug` wrapper is an
 //! optional thin layer:
 //!
 //! - [`params`] — the [`PitchParams`](params::PitchParams) model and its
@@ -15,9 +15,9 @@
 //!   `rt-ir-plugin-core`.
 //! - [`ui`] — pure, `egui`-free editor logic (interval labels, latency badge,
 //!   pitch-trajectory ring), unit-testable without the plugin framework.
-//! - `plugin` — the actual `nih-plug` `Plugin` implementation, compiled only
+//! - `plugin` — the actual `nice-plug` `Plugin` implementation, compiled only
 //!   with the **`nih`** feature (`cargo build -p rt-pitch --features nih`).
-//!   The `nih-plug-egui` editor (Phase 3) is behind the **`gui`** feature.
+//!   The `nice-plug-egui` editor (Phase 3) is behind the **`gui`** feature.
 //!   Kept off the default build so `cargo test` / `clippy` stay fast and
 //!   offline.
 

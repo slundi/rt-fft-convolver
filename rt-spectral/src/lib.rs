@@ -8,7 +8,7 @@
 //! # Layout
 //!
 //! Following the sibling `rt-pitch` / `rt-drive` convention, the DSP is
-//! **framework-agnostic** and fully unit-testable; the `nih-plug` wrapper is an
+//! **framework-agnostic** and fully unit-testable; the `nice-plug` wrapper is an
 //! optional thin layer:
 //!
 //! - [`params`] — the automatable control ranges and the
@@ -20,10 +20,10 @@
 //!   plus [`SpectralProcessor`](engine::SpectralProcessor) (audio thread: the
 //!   allocation-free render + the RT-safe Learn capture), joined by two
 //!   lock-free hand-offs.
-//! - `plugin` — the actual `nih-plug` `Plugin`, compiled only with the **`nih`**
+//! - `plugin` — the actual `nice-plug` `Plugin`, compiled only with the **`nih`**
 //!   feature (`cargo build -p rt-spectral --features nih`).  Kept off the
 //!   default build so `cargo test` / `clippy` stay fast and offline.  The
-//!   `nih-plug-egui` editor (spectrogram, profile overlay) lands in Phase 3.
+//!   `nice-plug-egui` editor (spectrogram, profile overlay) lands in Phase 3.
 
 pub mod engine;
 pub mod params;

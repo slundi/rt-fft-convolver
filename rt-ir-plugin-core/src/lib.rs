@@ -1,6 +1,6 @@
 //! Shared foundation for the `rt-ir-cab` and `rt-ir-reverb` plugins.
 //!
-//! This crate is **framework-agnostic**: it has no dependency on `nih-plug`
+//! This crate is **framework-agnostic**: it has no dependency on `nice-plug`
 //! (or any plugin format).  It provides the reusable, real-time-safe building
 //! blocks the two plugins wire together in later roadmap phases:
 //!

@@ -3,7 +3,7 @@
 //! # Layout
 //!
 //! Following the sibling `rt-neural-amp` / `rt-ir-cab` convention, the DSP is
-//! **framework-agnostic** and fully unit-testable; the `nih-plug` wrapper is
+//! **framework-agnostic** and fully unit-testable; the `nice-plug` wrapper is
 //! an optional thin layer:
 //!
 //! - [`params`] — the [`DriveParams`](params::DriveParams) model and its
@@ -11,7 +11,7 @@
 //! - [`engine`] — [`DriveController`](engine::DriveController) (off-RT) +
 //!   [`DriveProcessor`](engine::DriveProcessor) (audio thread), joined by the
 //!   lock-free handoff from `rt-ir-plugin-core`.
-//! - `plugin` — the actual `nih-plug` `Plugin` implementation, compiled only
+//! - `plugin` — the actual `nice-plug` `Plugin` implementation, compiled only
 //!   with the **`nih`** feature (`cargo build -p rt-drive --features nih`).
 //!   Kept off the default build so `cargo test` / `clippy` stay fast and
 //!   offline.

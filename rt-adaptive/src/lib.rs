@@ -4,7 +4,7 @@
 //! # Layout
 //!
 //! Following the sibling `rt-vox` / `rt-limiter` convention, the DSP is
-//! **framework-agnostic** and fully unit-testable; the `nih-plug` wrapper is an
+//! **framework-agnostic** and fully unit-testable; the `nice-plug` wrapper is an
 //! optional thin layer:
 //!
 //! - [`params`] — the [`AdaptiveParams`](params::AdaptiveParams) model with the
@@ -18,9 +18,9 @@
 //! - [`ui`] — pure, `egui`-free editor logic (frequency / Q / age formatting,
 //!   spectrum downsampling + dB normalisation, notch-marker positioning),
 //!   unit-testable without the plugin framework.
-//! - `plugin` — the actual `nih-plug` `Plugin` implementation, compiled only
+//! - `plugin` — the actual `nice-plug` `Plugin` implementation, compiled only
 //!   with the **`nih`** feature (`cargo build -p rt-adaptive --features nih`).
-//!   The `nih-plug-egui` editor (Phase 3) is behind the **`gui`** feature.
+//!   The `nice-plug-egui` editor (Phase 3) is behind the **`gui`** feature.
 //!   Kept off the default build so `cargo test` / `clippy` stay fast and offline.
 
 pub mod engine;

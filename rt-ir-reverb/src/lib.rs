@@ -3,7 +3,7 @@
 //! # Layout
 //!
 //! Same convention as `rt-ir-cab`: the DSP is **framework-agnostic** and fully
-//! unit-testable; the `nih-plug` wrapper is an optional thin layer.
+//! unit-testable; the `nice-plug` wrapper is an optional thin layer.
 //!
 //! - [`convolver`] — [`StereoConvolve`](convolver::StereoConvolve) abstraction
 //!   over stereo / true-stereo IRs + a stereo equal-power crossfader.
@@ -13,7 +13,7 @@
 //!   [`ReverbProcessor`](engine::ReverbProcessor) (audio thread).
 //! - [`block`] — [`StereoBlockAdapter`](block::StereoBlockAdapter), fixed-block
 //!   bridge with reported latency.
-//! - `plugin` — the `nih-plug` `Plugin`, compiled only with the **`nih`**
+//! - `plugin` — the `nice-plug` `Plugin`, compiled only with the **`nih`**
 //!   feature (`cargo build -p rt-ir-reverb --features nih`).
 //!
 //! The biquad EQ + gain helpers come from the shared

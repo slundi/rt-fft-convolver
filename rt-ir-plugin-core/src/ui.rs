@@ -1,6 +1,6 @@
 //! Framework-agnostic UI-state logic shared by both plugin editors.
 //!
-//! The actual rendering is `nih-plug-egui` code inside each plugin crate (see
+//! The actual rendering is `nice-plug-egui` code inside each plugin crate (see
 //! `docs/UI-lv2.md`), but the *decisions* that drive it — what state a slot pad
 //! is in, the down-sampled waveform to draw, the MIDI-activity blink, the info
 //! line — are pure functions with no GUI dependency, so they live here and are

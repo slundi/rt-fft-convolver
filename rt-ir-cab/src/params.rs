@@ -1,9 +1,9 @@
 //! Plain, framework-agnostic parameter model for the cab plugin.
 //!
 //! [`CabParams`] mirrors the roadmap's control list (Phase 1) as a simple
-//! `Copy` struct with documented ranges and defaults.  The `nih-plug` wrapper
+//! `Copy` struct with documented ranges and defaults.  The `nice-plug` wrapper
 //! (behind the `nih` feature) maps its automatable parameters onto these
-//! fields; keeping the model free of `nih-plug` lets us unit-test ranges,
+//! fields; keeping the model free of `nice-plug` lets us unit-test ranges,
 //! clamping, and presets without pulling in the plugin framework.
 
 /// Number of IR slots per plugin (roadmap: 8).

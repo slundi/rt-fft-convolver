@@ -2,7 +2,7 @@
 //!
 //! [`LoudnessParams`] mirrors the Phase-2 control list from
 //! `docs/Roadmap-10-loudness-metering.md` as a plain `Copy` struct.  Keeping it
-//! free of `nih-plug` (which lives behind the `nih` feature) lets the engine
+//! free of `nice-plug` (which lives behind the `nih` feature) lets the engine
 //! and the target/threshold logic be unit-tested without the plugin framework.
 //!
 //! # One engine, preset targets (Phase 0)

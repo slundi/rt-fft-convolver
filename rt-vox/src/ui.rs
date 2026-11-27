@@ -1,4 +1,4 @@
-//! Framework-agnostic UI logic for the (Phase-3) `nih-plug-egui` editor.
+//! Framework-agnostic UI logic for the (Phase-3) `nice-plug-egui` editor.
 //!
 //! The egui drawing lives in the `gui`-gated `plugin` module; everything here
 //! is pure, `egui`-free and therefore **unit-testable**:

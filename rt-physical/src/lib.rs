@@ -9,7 +9,7 @@
 //! # Layout
 //!
 //! Following the sibling `rt-fdn-reverb` convention, the DSP is
-//! **framework-agnostic** and fully unit-testable; the `nih-plug` wrapper is an
+//! **framework-agnostic** and fully unit-testable; the `nice-plug` wrapper is an
 //! optional thin layer:
 //!
 //! - [`params`] — the [`InstrumentParams`](params::InstrumentParams) model, the
@@ -20,10 +20,10 @@
 //!   all allocation-free on the audio thread.
 //! - [`ui`] — framework-agnostic display maths for the editor (the partial /
 //!   mode spectrum), unit-testable without the framework.
-//! - `plugin` — the actual `nih-plug` `Plugin`, compiled only with the **`nih`**
+//! - `plugin` — the actual `nice-plug` `Plugin`, compiled only with the **`nih`**
 //!   feature (`cargo build -p rt-physical --features nih`).  Kept off the
 //!   default build so `cargo test` / `clippy` stay fast and offline.  The
-//!   Phase-3 `nih-plug-egui` editor is behind the additional **`gui`** feature
+//!   Phase-3 `nice-plug-egui` editor is behind the additional **`gui`** feature
 //!   (`--features gui`), which links X11/OpenGL.
 
 pub mod engine;

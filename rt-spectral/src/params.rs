@@ -3,10 +3,10 @@
 //!
 //! The engine and its tests work directly with the core
 //! [`SpectralParams`](rt_spectral_core::SpectralParams) struct — this module
-//! only owns the *plugin-facing* ranges (the min/max each `nih-plug`
+//! only owns the *plugin-facing* ranges (the min/max each `nice-plug`
 //! `FloatParam`/`IntParam` is built with, mirroring the Phase-2 control list in
 //! `docs/Roadmap-04-spectral-processing.md`) plus [`clamp_params`], which pins a
-//! host snapshot back into those ranges.  Keeping this free of `nih-plug`
+//! host snapshot back into those ranges.  Keeping this free of `nice-plug`
 //! (which lives behind the `nih` feature) lets the ranges be unit-tested
 //! without the plugin framework.
 

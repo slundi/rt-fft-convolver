@@ -2,7 +2,7 @@
 //!
 //! [`PitchParams`] mirrors the Phase-2 control list from
 //! `docs/Roadmap-03-pitch-shift.md` as a plain `Copy` struct with documented
-//! ranges.  Keeping it free of `nih-plug` (which lives behind the `nih`
+//! ranges.  Keeping it free of `nice-plug` (which lives behind the `nih`
 //! feature) lets the engine and ranges be unit-tested without the plugin
 //! framework.
 //!
@@ -41,7 +41,7 @@ pub const MAX_PITCH_HZ: f32 = 1000.0;
 /// Pitch-shift algorithm — selects which [`rt_pitch_core::Shifter`] is built.
 ///
 /// The framework-agnostic twin of the plugin's `#[derive(Enum)]` control; the
-/// mapping keeps `nih-plug` out of the engine and its tests.
+/// mapping keeps `nice-plug` out of the engine and its tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Algorithm {
     /// Phase vocoder — polyphonic / chords, arbitrary ratios.  The default.

@@ -1,7 +1,7 @@
 //! Framework-agnostic editor helpers — metering maths and readout formatters,
 //! `egui`-free and unit-tested.
 //!
-//! The Phase-3 (`nih-plug-egui`) editor draws the spectrum, per-band
+//! The Phase-3 (`nice-plug-egui`) editor draws the spectrum, per-band
 //! gain-reduction meters and transfer curves on top of these; keeping the
 //! numeric behaviour here lets it be tested without any GUI toolkit, and lets
 //! `plugin.rs` reuse [`peak_dbfs`] for its input/output meters.

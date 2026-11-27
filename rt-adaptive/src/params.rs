@@ -2,7 +2,7 @@
 //!
 //! [`AdaptiveParams`] mirrors the Phase-2 control list from
 //! `docs/Roadmap-09-adaptive-filters.md` as a plain `Copy` struct with
-//! documented ranges.  Keeping it free of `nih-plug` (which lives behind the
+//! documented ranges.  Keeping it free of `nice-plug` (which lives behind the
 //! `nih` feature) lets the engine and ranges be unit-tested without the plugin
 //! framework.
 //!

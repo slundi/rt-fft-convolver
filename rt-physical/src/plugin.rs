@@ -1,4 +1,4 @@
-//! `nih-plug` wrapper for the physical-modelling instrument (compiled only with
+//! `nice-plug` wrapper for the physical-modelling instrument (compiled only with
 //! the `nih` feature).
 //!
 //! A thin framework layer over the tested, framework-agnostic
@@ -28,9 +28,15 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use nih_plug::prelude::*;
+use nice_plug::midi::Key;
+use nice_plug::prelude::*;
 #[cfg(feature = "gui")]
-use nih_plug_egui::{EguiState, create_egui_editor, egui, widgets};
+use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize};
+#[cfg(feature = "gui")]
+use nice_plug_egui::{
+    EguiEditor, EguiEditorState, EguiNiceSettings, NiceEguiApp, RepaintNotifier,
+    create_egui_editor, widgets,
+};
 
 use crate::engine::PhysicalEngine;
 #[cfg(feature = "gui")]
@@ -87,10 +93,6 @@ struct PhysicalPluginParams {
     polyphony: IntParam,
     #[id = "byp"]
     bypass: BoolParam,
-
-    #[cfg(feature = "gui")]
-    #[persist = "editor-state"]
-    editor_state: Arc<EguiState>,
 }
 
 /// Build a `0..=1` percent `FloatParam`.
@@ -196,8 +198,6 @@ impl Default for PhysicalPluginParams {
             ),
             bypass: BoolParam::new("Bypass", false)
                 .with_value_to_string(formatters::v2s_bool_bypass()),
-            #[cfg(feature = "gui")]
-            editor_state: EguiState::from_size(560, 620),
         }
     }
 }
@@ -245,6 +245,11 @@ pub struct PhysicalPlugin {
     /// Bumped on each note-on so the editor's note-activity LED can blink.
     #[cfg(feature = "gui")]
     note_counter: Arc<AtomicU32>,
+
+    /// Editor window size / open flag.  Not persisted: nice-plug leaves the
+    /// window size to the host.
+    #[cfg(feature = "gui")]
+    editor_state: Arc<EguiEditorState>,
 }
 
 impl Default for PhysicalPlugin {
@@ -258,6 +263,8 @@ impl Default for PhysicalPlugin {
             voice_meter: Arc::new(AtomicU32::new(0)),
             #[cfg(feature = "gui")]
             note_counter: Arc::new(AtomicU32::new(0)),
+            #[cfg(feature = "gui")]
+            editor_state: EguiEditorState::from_size(EDITOR_SIZE, 1.0),
         }
     }
 }
@@ -283,9 +290,27 @@ impl PhysicalPlugin {
 /// borrow the engine and the override state without re-borrowing `self`.
 fn apply_event(engine: &mut PhysicalEngine, midi: &mut MidiOverrides, event: &NoteEvent<()>) {
     match *event {
-        NoteEvent::NoteOn { note, velocity, .. } => engine.note_on(note, velocity),
-        NoteEvent::NoteOff { note, .. } => engine.note_off(note),
-        NoteEvent::Choke { note, .. } => engine.note_off(note),
+        NoteEvent::NoteOn {
+            key: Key::Number(note),
+            velocity,
+            ..
+        } => engine.note_on(note, velocity),
+        NoteEvent::NoteOff {
+            key: Key::Number(note),
+            ..
+        }
+        | NoteEvent::Choke {
+            key: Key::Number(note),
+            ..
+        } => engine.note_off(note),
+        // A wildcard key (CLAP key −1) addresses every note: release them all
+        // so the tails still ring out, unlike a hard `reset`.
+        NoteEvent::NoteOff {
+            key: Key::Wildcard, ..
+        }
+        | NoteEvent::Choke {
+            key: Key::Wildcard, ..
+        } => (0..=127).for_each(|note| engine.note_off(note)),
         NoteEvent::MidiCC { cc, value, .. } if cc == CC_DAMPING => {
             midi.damping = Some(value.clamp(0.0, 1.0));
         }
@@ -377,6 +402,172 @@ fn draw_voice_meter(
     });
 }
 
+/// Initial editor window size, in logical pixels.
+#[cfg(feature = "gui")]
+const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(560.0, 620.0);
+
+/// The egui editor: the handles shared with the audio thread plus the
+/// display state.  Created once in [`Plugin::editor`] and kept across window
+/// close / re-open.
+#[cfg(feature = "gui")]
+pub struct PhysicalEditor {
+    params: Arc<PhysicalPluginParams>,
+    cpu_meter: Arc<AtomicU32>,
+    voice_meter: Arc<AtomicU32>,
+    note_counter: Arc<AtomicU32>,
+    /// Host GUI context for parameter edits; `Some` only while the window is open.
+    gui_context: Option<GuiContext>,
+    state: PhysicalEditorState,
+}
+
+#[cfg(feature = "gui")]
+impl NiceEguiApp for PhysicalEditor {
+    fn build(
+        &mut self,
+        _egui_ctx: egui::Context,
+        nice_gui_ctx: GuiContext,
+        _frame: &mut nice_plug_egui::Frame,
+    ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
+        self.gui_context = Some(nice_gui_ctx);
+        Ok(())
+    }
+
+    fn editor_closed(&mut self) {
+        self.gui_context = None;
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut nice_plug_egui::Frame) {
+        use egui::Color32;
+
+        // Amber accent — a warm "acoustic instrument" tone, distinct from the
+        // violet reverb and the teal restoration / IR plugins.
+        const ACCENT: Color32 = Color32::from_rgb(0xe0, 0xa8, 0x54);
+        const PANEL: Color32 = Color32::from_rgb(0x1a, 0x16, 0x10);
+        const GRID: Color32 = Color32::from_rgb(0x32, 0x2c, 0x22);
+        const DIM: Color32 = Color32::from_rgb(0x2a, 0x24, 0x1c);
+        const LIT: Color32 = Color32::from_rgb(0x6a, 0xd0, 0x8a);
+
+        let Some(gui_context) = self.gui_context.as_ref() else {
+            return;
+        };
+        let setter = &gui_context.param_setter();
+        let state = &mut self.state;
+        let params = &self.params;
+        let cpu_meter = &self.cpu_meter;
+        let voice_meter = &self.voice_meter;
+        let note_counter = &self.note_counter;
+
+        // Drive the note-activity LED from the shared counter.
+        let count = note_counter.load(Ordering::Relaxed);
+        if count != state.last_note {
+            state.last_note = count;
+            state.note_level = 1.0;
+        }
+        state.note_level = (state.note_level - 0.08).max(0.0);
+
+        // Recompute the spectrum preview only when parameters change.
+        let snapshot = params.snapshot();
+        if state.last_params != Some(snapshot) {
+            state.spectrum = partial_spectrum(&snapshot);
+            state.last_params = Some(snapshot);
+        }
+
+        let model = model_from_index(params.model.value() as usize);
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            // ── Header: title · note LED · bypass ───────────────────
+            ui.horizontal(|ui| {
+                ui.heading("RT Physical");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
+                    ui.label("Bypass");
+                    let (led, _) =
+                        ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    let level = state.note_level;
+                    let col = Color32::from_rgb(
+                        (0x30 as f32 + (LIT.r() as f32 - 0x30 as f32) * level) as u8,
+                        (0x30 as f32 + (LIT.g() as f32 - 0x30 as f32) * level) as u8,
+                        (0x30 as f32 + (LIT.b() as f32 - 0x30 as f32) * level) as u8,
+                    );
+                    ui.painter().circle_filled(led.center(), 5.0, col);
+                    ui.label("Note");
+                });
+            });
+            ui.separator();
+
+            // ── Model selector (dropdown switches the visible controls) ──
+            ui.horizontal(|ui| {
+                ui.label("Model");
+                for (index, &family) in MODELS.iter().enumerate() {
+                    let active = model_to_index(model) == index;
+                    let fill = if active { ACCENT } else { DIM };
+                    if ui
+                        .add(egui::Button::new(model_label(family)).fill(fill))
+                        .clicked()
+                    {
+                        setter.begin_set_parameter(&params.model);
+                        setter.set_parameter(&params.model, index as i32);
+                        setter.end_set_parameter(&params.model);
+                    }
+                }
+            });
+
+            // ── Partial-spectrum visualiser ─────────────────────────
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Partial spectrum").weak());
+            draw_spectrum(ui, &state.spectrum, PANEL, GRID, ACCENT);
+
+            // ── Voice-activity meter + CPU ──────────────────────────
+            let active = voice_meter.load(Ordering::Relaxed) as usize;
+            draw_voice_meter(ui, active, params.polyphony.value() as usize, LIT, DIM);
+            let cpu = f32::from_bits(cpu_meter.load(Ordering::Relaxed));
+            ui.label(format!("CPU {:.1} %", (cpu * 100.0).clamp(0.0, 999.0)));
+            ui.separator();
+
+            // ── Model-specific + shared/global controls ─────────────
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("physical-controls")
+                    .num_columns(2)
+                    .spacing(egui::vec2(8.0, 4.0))
+                    .show(ui, |ui| {
+                        let row = |ui: &mut egui::Ui, label: &str, param: &FloatParam| {
+                            ui.label(label);
+                            ui.add(widgets::ParamSlider::for_param(param, setter));
+                            ui.end_row();
+                        };
+                        let int_row = |ui: &mut egui::Ui, label: &str, param: &IntParam| {
+                            ui.label(label);
+                            ui.add(widgets::ParamSlider::for_param(param, setter));
+                            ui.end_row();
+                        };
+
+                        match model {
+                            Model::Plucked => {
+                                row(ui, "Pluck Position", &params.pluck_position);
+                                row(ui, "Pick Hardness", &params.pick_hardness);
+                                row(ui, "Damping", &params.damping);
+                                int_row(ui, "Body Type", &params.body);
+                                row(ui, "Detune", &params.detune);
+                            }
+                            Model::Modal => {
+                                int_row(ui, "Modes", &params.num_modes);
+                                int_row(ui, "Frequency Ratios", &params.preset);
+                                row(ui, "Decay Slope", &params.decay_slope);
+                                row(ui, "Damping", &params.damping);
+                            }
+                        }
+
+                        // Shared + global.
+                        row(ui, "Decay", &params.decay_s);
+                        row(ui, "Gain", &params.gain_db);
+                        row(ui, "Mix", &params.mix);
+                        int_row(ui, "Polyphony", &params.polyphony);
+                    });
+            });
+        });
+    }
+}
+
 impl Plugin for PhysicalPlugin {
     const NAME: &'static str = "RT Physical";
     const VENDOR: &'static str = "Sébastien Lundi";
@@ -401,6 +592,10 @@ impl Plugin for PhysicalPlugin {
     const MIDI_INPUT: MidiConfig = MidiConfig::Basic;
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
+    #[cfg(feature = "gui")]
+    type Editor = EguiEditor<PhysicalEditor>;
+    #[cfg(not(feature = "gui"))]
+    type Editor = ();
     type SysExMessage = ();
     type BackgroundTask = ();
 
@@ -409,144 +604,28 @@ impl Plugin for PhysicalPlugin {
     }
 
     #[cfg(feature = "gui")]
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        use egui::Color32;
-
-        // Amber accent — a warm "acoustic instrument" tone, distinct from the
-        // violet reverb and the teal restoration / IR plugins.
-        const ACCENT: Color32 = Color32::from_rgb(0xe0, 0xa8, 0x54);
-        const PANEL: Color32 = Color32::from_rgb(0x1a, 0x16, 0x10);
-        const GRID: Color32 = Color32::from_rgb(0x32, 0x2c, 0x22);
-        const DIM: Color32 = Color32::from_rgb(0x2a, 0x24, 0x1c);
-        const LIT: Color32 = Color32::from_rgb(0x6a, 0xd0, 0x8a);
-
-        let params = self.params.clone();
-        let cpu_meter = self.cpu_meter.clone();
-        let voice_meter = self.voice_meter.clone();
-        let note_counter = self.note_counter.clone();
-
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        let app = PhysicalEditor {
+            params: self.params.clone(),
+            cpu_meter: self.cpu_meter.clone(),
+            voice_meter: self.voice_meter.clone(),
+            note_counter: self.note_counter.clone(),
+            gui_context: None,
+            state: PhysicalEditorState::default(),
+        };
         create_egui_editor(
-            self.params.editor_state.clone(),
-            PhysicalEditorState::default(),
-            |_ctx, _state| {},
-            move |ctx, setter, state| {
-                // Drive the note-activity LED from the shared counter.
-                let count = note_counter.load(Ordering::Relaxed);
-                if count != state.last_note {
-                    state.last_note = count;
-                    state.note_level = 1.0;
-                }
-                state.note_level = (state.note_level - 0.08).max(0.0);
-
-                // Recompute the spectrum preview only when parameters change.
-                let snapshot = params.snapshot();
-                if state.last_params != Some(snapshot) {
-                    state.spectrum = partial_spectrum(&snapshot);
-                    state.last_params = Some(snapshot);
-                }
-
-                let model = model_from_index(params.model.value() as usize);
-
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    // ── Header: title · note LED · bypass ───────────────────
-                    ui.horizontal(|ui| {
-                        ui.heading("RT Physical");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
-                            ui.label("Bypass");
-                            let (led, _) = ui
-                                .allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                            let level = state.note_level;
-                            let col = Color32::from_rgb(
-                                (0x30 as f32 + (LIT.r() as f32 - 0x30 as f32) * level) as u8,
-                                (0x30 as f32 + (LIT.g() as f32 - 0x30 as f32) * level) as u8,
-                                (0x30 as f32 + (LIT.b() as f32 - 0x30 as f32) * level) as u8,
-                            );
-                            ui.painter().circle_filled(led.center(), 5.0, col);
-                            ui.label("Note");
-                        });
-                    });
-                    ui.separator();
-
-                    // ── Model selector (dropdown switches the visible controls) ──
-                    ui.horizontal(|ui| {
-                        ui.label("Model");
-                        for (index, &family) in MODELS.iter().enumerate() {
-                            let active = model_to_index(model) == index;
-                            let fill = if active { ACCENT } else { DIM };
-                            if ui
-                                .add(egui::Button::new(model_label(family)).fill(fill))
-                                .clicked()
-                            {
-                                setter.begin_set_parameter(&params.model);
-                                setter.set_parameter(&params.model, index as i32);
-                                setter.end_set_parameter(&params.model);
-                            }
-                        }
-                    });
-
-                    // ── Partial-spectrum visualiser ─────────────────────────
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Partial spectrum").weak());
-                    draw_spectrum(ui, &state.spectrum, PANEL, GRID, ACCENT);
-
-                    // ── Voice-activity meter + CPU ──────────────────────────
-                    let active = voice_meter.load(Ordering::Relaxed) as usize;
-                    draw_voice_meter(ui, active, params.polyphony.value() as usize, LIT, DIM);
-                    let cpu = f32::from_bits(cpu_meter.load(Ordering::Relaxed));
-                    ui.label(format!("CPU {:.1} %", (cpu * 100.0).clamp(0.0, 999.0)));
-                    ui.separator();
-
-                    // ── Model-specific + shared/global controls ─────────────
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        egui::Grid::new("physical-controls")
-                            .num_columns(2)
-                            .spacing(egui::vec2(8.0, 4.0))
-                            .show(ui, |ui| {
-                                let row = |ui: &mut egui::Ui, label: &str, param: &FloatParam| {
-                                    ui.label(label);
-                                    ui.add(widgets::ParamSlider::for_param(param, setter));
-                                    ui.end_row();
-                                };
-                                let int_row = |ui: &mut egui::Ui, label: &str, param: &IntParam| {
-                                    ui.label(label);
-                                    ui.add(widgets::ParamSlider::for_param(param, setter));
-                                    ui.end_row();
-                                };
-
-                                match model {
-                                    Model::Plucked => {
-                                        row(ui, "Pluck Position", &params.pluck_position);
-                                        row(ui, "Pick Hardness", &params.pick_hardness);
-                                        row(ui, "Damping", &params.damping);
-                                        int_row(ui, "Body Type", &params.body);
-                                        row(ui, "Detune", &params.detune);
-                                    }
-                                    Model::Modal => {
-                                        int_row(ui, "Modes", &params.num_modes);
-                                        int_row(ui, "Frequency Ratios", &params.preset);
-                                        row(ui, "Decay Slope", &params.decay_slope);
-                                        row(ui, "Damping", &params.damping);
-                                    }
-                                }
-
-                                // Shared + global.
-                                row(ui, "Decay", &params.decay_s);
-                                row(ui, "Gain", &params.gain_db);
-                                row(ui, "Mix", &params.mix);
-                                int_row(ui, "Polyphony", &params.polyphony);
-                            });
-                    });
-                });
-            },
+            self.editor_state.clone(),
+            RepaintNotifier::new(),
+            EguiNiceSettings::default(),
+            app,
         )
     }
 
-    fn initialize(
+    fn activate(
         &mut self,
         _audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        context: &mut impl InitContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         let sample_rate = buffer_config.sample_rate.max(1.0);
         let snapshot = self.params.snapshot();
@@ -655,5 +734,5 @@ impl Vst3Plugin for PhysicalPlugin {
         &[Vst3SubCategory::Instrument, Vst3SubCategory::Synth];
 }
 
-nih_export_clap!(PhysicalPlugin);
-nih_export_vst3!(PhysicalPlugin);
+nice_export_clap!(PhysicalPlugin);
+nice_export_vst3!(PhysicalPlugin);

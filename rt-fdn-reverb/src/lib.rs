@@ -8,7 +8,7 @@
 //! # Layout
 //!
 //! Following the sibling `rt-ir-reverb` / `rt-spectral` convention, the DSP is
-//! **framework-agnostic** and fully unit-testable; the `nih-plug` wrapper is an
+//! **framework-agnostic** and fully unit-testable; the `nice-plug` wrapper is an
 //! optional thin layer:
 //!
 //! - [`params`] — the [`ReverbParams`](params::ReverbParams) model, the
@@ -22,10 +22,10 @@
 //! - [`ui`] — framework-agnostic editor helpers: the impulse-response
 //!   decay-envelope visualiser plus dB / intensity conversions, unit-testable
 //!   without `egui`.
-//! - `plugin` — the actual `nih-plug` `Plugin`, compiled only with the **`nih`**
+//! - `plugin` — the actual `nice-plug` `Plugin`, compiled only with the **`nih`**
 //!   feature (`cargo build -p rt-fdn-reverb --features nih`).  Kept off the
 //!   default build so `cargo test` / `clippy` stay fast and offline.  The
-//!   `nih-plug-egui` editor (preset rack, IR-decay visualiser, freeze/MIDI
+//!   `nice-plug-egui` editor (preset rack, IR-decay visualiser, freeze/MIDI
 //!   LEDs) is built with the **`gui`** feature
 //!   (`cargo build -p rt-fdn-reverb --features gui`).
 

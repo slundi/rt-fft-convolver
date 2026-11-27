@@ -1,7 +1,7 @@
 //! Plain, framework-agnostic parameter model for the FDN reverb plugin.
 //!
 //! Mirrors the Phase-2 control list in `docs/Roadmap-05-fdn-reverb.md`.  The
-//! `nih-plug` wrapper (behind the `nih` feature) maps its automatable
+//! `nice-plug` wrapper (behind the `nih` feature) maps its automatable
 //! parameters onto these fields; keeping the model framework-free lets us
 //! unit-test ranges, clamping, and the percent → engine-unit mappings without
 //! the plugin runtime.

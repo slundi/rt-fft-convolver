@@ -1,4 +1,4 @@
-//! `nih-plug` wrapper for the FDN reverb (compiled only with the `nih` feature).
+//! `nice-plug` wrapper for the FDN reverb (compiled only with the `nih` feature).
 //!
 //! A thin framework layer over the tested, framework-agnostic
 //! [`ReverbEngine`](crate::engine::ReverbEngine): it declares the automatable
@@ -24,9 +24,14 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use nih_plug::prelude::*;
+use nice_plug::prelude::*;
 #[cfg(feature = "gui")]
-use nih_plug_egui::{EguiState, create_egui_editor, egui, widgets};
+use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize};
+#[cfg(feature = "gui")]
+use nice_plug_egui::{
+    EguiEditor, EguiEditorState, EguiNiceSettings, NiceEguiApp, RepaintNotifier,
+    create_egui_editor, widgets,
+};
 use rt_fdn_core::PRESETS;
 use rt_ir_plugin_core::program_to_slot;
 #[cfg(feature = "gui")]
@@ -120,10 +125,6 @@ struct FdnReverbParams {
     freeze: BoolParam,
     #[id = "byp"]
     bypass: BoolParam,
-
-    #[cfg(feature = "gui")]
-    #[persist = "editor-state"]
-    editor_state: Arc<EguiState>,
 }
 
 /// Build a linear `FloatParam` over an inclusive `(min, max)` range.
@@ -208,8 +209,6 @@ impl Default for FdnReverbParams {
             freeze: BoolParam::new("Freeze", defaults.freeze),
             bypass: BoolParam::new("Bypass", false)
                 .with_value_to_string(formatters::v2s_bool_bypass()),
-            #[cfg(feature = "gui")]
-            editor_state: EguiState::from_size(640, 560),
         }
     }
 }
@@ -270,6 +269,11 @@ pub struct FdnReverbPlugin {
     /// at the host rate (filter loss per second is rate-dependent).
     #[cfg(feature = "gui")]
     sample_rate_hz: Arc<AtomicU32>,
+
+    /// Editor window size / open flag.  Not persisted: nice-plug leaves the
+    /// window size to the host.
+    #[cfg(feature = "gui")]
+    editor_state: Arc<EguiEditorState>,
 }
 
 impl Default for FdnReverbPlugin {
@@ -283,6 +287,8 @@ impl Default for FdnReverbPlugin {
             midi_counter: Arc::new(AtomicU32::new(0)),
             #[cfg(feature = "gui")]
             sample_rate_hz: Arc::new(AtomicU32::new(48_000.0f32.to_bits())),
+            #[cfg(feature = "gui")]
+            editor_state: EguiEditorState::from_size(EDITOR_SIZE, 1.0),
         }
     }
 }
@@ -432,6 +438,209 @@ fn draw_envelope(
         .add(egui::Shape::line(line, egui::Stroke::new(2.0, accent)));
 }
 
+/// Initial editor window size, in logical pixels.
+#[cfg(feature = "gui")]
+const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(640.0, 560.0);
+
+/// The egui editor: the handles shared with the audio thread plus the
+/// display state.  Created once in [`Plugin::editor`] and kept across window
+/// close / re-open.
+#[cfg(feature = "gui")]
+pub struct FdnReverbEditor {
+    params: Arc<FdnReverbParams>,
+    cpu_meter: Arc<AtomicU32>,
+    midi_counter: Arc<AtomicU32>,
+    sample_rate_hz: Arc<AtomicU32>,
+    /// Host GUI context for parameter edits; `Some` only while the window is open.
+    gui_context: Option<GuiContext>,
+    state: FdnEditorState,
+}
+
+#[cfg(feature = "gui")]
+impl NiceEguiApp for FdnReverbEditor {
+    fn build(
+        &mut self,
+        _egui_ctx: egui::Context,
+        nice_gui_ctx: GuiContext,
+        _frame: &mut nice_plug_egui::Frame,
+    ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
+        self.gui_context = Some(nice_gui_ctx);
+        Ok(())
+    }
+
+    fn editor_closed(&mut self) {
+        self.gui_context = None;
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut nice_plug_egui::Frame) {
+        use egui::Color32;
+
+        // Violet accent — distinct from the teal restoration / IR plugins.
+        const ACCENT: Color32 = Color32::from_rgb(0x9a, 0x7c, 0xf0);
+        const PANEL: Color32 = Color32::from_rgb(0x16, 0x14, 0x1e);
+        const GRID: Color32 = Color32::from_rgb(0x2c, 0x2a, 0x38);
+        const FROZEN: Color32 = Color32::from_rgb(0x5a, 0xc8, 0xff);
+        const DIM: Color32 = Color32::from_rgb(0x24, 0x22, 0x2e);
+
+        let Some(gui_context) = self.gui_context.as_ref() else {
+            return;
+        };
+        let setter = &gui_context.param_setter();
+        let state = &mut self.state;
+        let params = &self.params;
+        let cpu_meter = &self.cpu_meter;
+        let midi_counter = &self.midi_counter;
+        let sample_rate_hz = &self.sample_rate_hz;
+
+        // Drive the MIDI LED from the shared counter.
+        let count = midi_counter.load(Ordering::Relaxed);
+        if count != state.last_midi {
+            state.last_midi = count;
+            state.midi.trigger(true);
+        }
+        state.midi.decay(0.08);
+
+        // Recompute the decay preview only when the parameters change.
+        let snapshot = params.snapshot();
+        if state.last_params != Some(snapshot) {
+            let sample_rate =
+                f32::from_bits(sample_rate_hz.load(Ordering::Relaxed)).max(1.0) as u32;
+            state.envelope = decay_envelope_db(
+                &snapshot,
+                sample_rate,
+                envelope_seconds(snapshot.decay_s),
+                ENVELOPE_BUCKETS,
+            );
+            state.last_params = Some(snapshot);
+        }
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            // ── Header: title · freeze LED · MIDI LED · bypass ──────
+            ui.horizontal(|ui| {
+                ui.heading("RT FDN Reverb");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
+                    ui.label("Bypass");
+
+                    // MIDI activity LED.
+                    let (led, _) =
+                        ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    let base = match state.midi.status() {
+                        MidiStatus::Recognised => Color32::from_rgb(0x4e, 0xc3, 0x6a),
+                        MidiStatus::Unrecognised => Color32::from_rgb(0xd9, 0x4a, 0x4a),
+                        MidiStatus::Idle => Color32::from_gray(0x30),
+                    };
+                    let level = state.midi.level();
+                    let col = Color32::from_rgb(
+                        (0x30 as f32 + (base.r() as f32 - 0x30 as f32) * level) as u8,
+                        (0x30 as f32 + (base.g() as f32 - 0x30 as f32) * level) as u8,
+                        (0x30 as f32 + (base.b() as f32 - 0x30 as f32) * level) as u8,
+                    );
+                    ui.painter().circle_filled(led.center(), 5.0, col);
+                    ui.label("MIDI");
+
+                    // Freeze LED.
+                    let frozen = params.freeze.value();
+                    let (fled, _) =
+                        ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    ui.painter().circle_filled(
+                        fled.center(),
+                        5.0,
+                        if frozen {
+                            FROZEN
+                        } else {
+                            Color32::from_gray(0x30)
+                        },
+                    );
+                    ui.label("Freeze");
+                });
+            });
+            ui.separator();
+
+            // ── Preset rack: 8 pads labelled with each slot's space ──
+            let current = params.current_preset.value();
+            ui.horizontal(|ui| {
+                for slot in 0..NUM_PRESETS {
+                    let space = params.slots[slot].space.value() as usize;
+                    let name = PRESETS.get(space).map(|p| p.name).unwrap_or("—");
+                    let enabled = params.slots[slot].enabled.value();
+                    let active = slot as i32 == current;
+                    let fill = if active {
+                        ACCENT
+                    } else if enabled {
+                        DIM
+                    } else {
+                        PANEL
+                    };
+                    let resp = ui.add_sized(
+                        egui::vec2(70.0, 40.0),
+                        egui::Button::new(format!("{}\n{name}", slot + 1)).fill(fill),
+                    );
+                    if resp.clicked() {
+                        setter.begin_set_parameter(&params.current_preset);
+                        setter.set_parameter(&params.current_preset, slot as i32);
+                        setter.end_set_parameter(&params.current_preset);
+                    }
+                }
+            });
+
+            // ── Active slot: space + enabled ─────────────────────────
+            let active_slot = (current as usize).min(NUM_PRESETS - 1);
+            ui.horizontal(|ui| {
+                ui.label("Space");
+                ui.add(widgets::ParamSlider::for_param(
+                    &params.slots[active_slot].space,
+                    setter,
+                ));
+                ui.add(widgets::ParamSlider::for_param(
+                    &params.slots[active_slot].enabled,
+                    setter,
+                ));
+            });
+
+            // ── Decay-envelope visualiser ────────────────────────────
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Impulse decay").weak());
+            draw_envelope(ui, &state.envelope, PANEL, GRID, ACCENT);
+
+            // ── CPU meter ────────────────────────────────────────────
+            let cpu = f32::from_bits(cpu_meter.load(Ordering::Relaxed));
+            ui.label(format!("CPU {:.1} %", (cpu * 100.0).clamp(0.0, 999.0)));
+            ui.separator();
+
+            // ── Global controls ──────────────────────────────────────
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("fdn-controls")
+                    .num_columns(2)
+                    .spacing(egui::vec2(8.0, 4.0))
+                    .show(ui, |ui| {
+                        let row = |ui: &mut egui::Ui, label: &str, param: &FloatParam| {
+                            ui.label(label);
+                            ui.add(widgets::ParamSlider::for_param(param, setter));
+                            ui.end_row();
+                        };
+                        row(ui, "Decay", &params.decay_s);
+                        row(ui, "Size", &params.size);
+                        row(ui, "Damping", &params.damping);
+                        row(ui, "Diffusion", &params.diffusion);
+                        row(ui, "Mod Depth", &params.mod_depth);
+                        row(ui, "Mod Rate", &params.mod_rate);
+                        row(ui, "Pre-Delay", &params.predelay_ms);
+                        row(ui, "Crossfade", &params.crossfade_ms);
+                        row(ui, "Low Cut", &params.low_cut);
+                        row(ui, "High Cut", &params.high_cut);
+                        row(ui, "Width", &params.width);
+                        row(ui, "Dry", &params.dry_db);
+                        row(ui, "Wet", &params.wet_db);
+                        ui.label("Freeze");
+                        ui.add(widgets::ParamSlider::for_param(&params.freeze, setter));
+                        ui.end_row();
+                    });
+            });
+        });
+    }
+}
+
 impl Plugin for FdnReverbPlugin {
     const NAME: &'static str = "RT FDN Reverb";
     const VENDOR: &'static str = "Sébastien Lundi";
@@ -449,6 +658,10 @@ impl Plugin for FdnReverbPlugin {
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
+    #[cfg(feature = "gui")]
+    type Editor = EguiEditor<FdnReverbEditor>;
+    #[cfg(not(feature = "gui"))]
+    type Editor = ();
     type SysExMessage = ();
     type BackgroundTask = ();
 
@@ -457,181 +670,28 @@ impl Plugin for FdnReverbPlugin {
     }
 
     #[cfg(feature = "gui")]
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        use egui::Color32;
-
-        // Violet accent — distinct from the teal restoration / IR plugins.
-        const ACCENT: Color32 = Color32::from_rgb(0x9a, 0x7c, 0xf0);
-        const PANEL: Color32 = Color32::from_rgb(0x16, 0x14, 0x1e);
-        const GRID: Color32 = Color32::from_rgb(0x2c, 0x2a, 0x38);
-        const FROZEN: Color32 = Color32::from_rgb(0x5a, 0xc8, 0xff);
-        const DIM: Color32 = Color32::from_rgb(0x24, 0x22, 0x2e);
-
-        let params = self.params.clone();
-        let cpu_meter = self.cpu_meter.clone();
-        let midi_counter = self.midi_counter.clone();
-        let sample_rate_hz = self.sample_rate_hz.clone();
-
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        let app = FdnReverbEditor {
+            params: self.params.clone(),
+            cpu_meter: self.cpu_meter.clone(),
+            midi_counter: self.midi_counter.clone(),
+            sample_rate_hz: self.sample_rate_hz.clone(),
+            gui_context: None,
+            state: FdnEditorState::default(),
+        };
         create_egui_editor(
-            self.params.editor_state.clone(),
-            FdnEditorState::default(),
-            |_ctx, _state| {},
-            move |ctx, setter, state| {
-                // Drive the MIDI LED from the shared counter.
-                let count = midi_counter.load(Ordering::Relaxed);
-                if count != state.last_midi {
-                    state.last_midi = count;
-                    state.midi.trigger(true);
-                }
-                state.midi.decay(0.08);
-
-                // Recompute the decay preview only when the parameters change.
-                let snapshot = params.snapshot();
-                if state.last_params != Some(snapshot) {
-                    let sample_rate =
-                        f32::from_bits(sample_rate_hz.load(Ordering::Relaxed)).max(1.0) as u32;
-                    state.envelope = decay_envelope_db(
-                        &snapshot,
-                        sample_rate,
-                        envelope_seconds(snapshot.decay_s),
-                        ENVELOPE_BUCKETS,
-                    );
-                    state.last_params = Some(snapshot);
-                }
-
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    // ── Header: title · freeze LED · MIDI LED · bypass ──────
-                    ui.horizontal(|ui| {
-                        ui.heading("RT FDN Reverb");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
-                            ui.label("Bypass");
-
-                            // MIDI activity LED.
-                            let (led, _) = ui
-                                .allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                            let base = match state.midi.status() {
-                                MidiStatus::Recognised => Color32::from_rgb(0x4e, 0xc3, 0x6a),
-                                MidiStatus::Unrecognised => Color32::from_rgb(0xd9, 0x4a, 0x4a),
-                                MidiStatus::Idle => Color32::from_gray(0x30),
-                            };
-                            let level = state.midi.level();
-                            let col = Color32::from_rgb(
-                                (0x30 as f32 + (base.r() as f32 - 0x30 as f32) * level) as u8,
-                                (0x30 as f32 + (base.g() as f32 - 0x30 as f32) * level) as u8,
-                                (0x30 as f32 + (base.b() as f32 - 0x30 as f32) * level) as u8,
-                            );
-                            ui.painter().circle_filled(led.center(), 5.0, col);
-                            ui.label("MIDI");
-
-                            // Freeze LED.
-                            let frozen = params.freeze.value();
-                            let (fled, _) = ui
-                                .allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                            ui.painter().circle_filled(
-                                fled.center(),
-                                5.0,
-                                if frozen {
-                                    FROZEN
-                                } else {
-                                    Color32::from_gray(0x30)
-                                },
-                            );
-                            ui.label("Freeze");
-                        });
-                    });
-                    ui.separator();
-
-                    // ── Preset rack: 8 pads labelled with each slot's space ──
-                    let current = params.current_preset.value();
-                    ui.horizontal(|ui| {
-                        for slot in 0..NUM_PRESETS {
-                            let space = params.slots[slot].space.value() as usize;
-                            let name = PRESETS.get(space).map(|p| p.name).unwrap_or("—");
-                            let enabled = params.slots[slot].enabled.value();
-                            let active = slot as i32 == current;
-                            let fill = if active {
-                                ACCENT
-                            } else if enabled {
-                                DIM
-                            } else {
-                                PANEL
-                            };
-                            let resp = ui.add_sized(
-                                egui::vec2(70.0, 40.0),
-                                egui::Button::new(format!("{}\n{name}", slot + 1)).fill(fill),
-                            );
-                            if resp.clicked() {
-                                setter.begin_set_parameter(&params.current_preset);
-                                setter.set_parameter(&params.current_preset, slot as i32);
-                                setter.end_set_parameter(&params.current_preset);
-                            }
-                        }
-                    });
-
-                    // ── Active slot: space + enabled ─────────────────────────
-                    let active_slot = (current as usize).min(NUM_PRESETS - 1);
-                    ui.horizontal(|ui| {
-                        ui.label("Space");
-                        ui.add(widgets::ParamSlider::for_param(
-                            &params.slots[active_slot].space,
-                            setter,
-                        ));
-                        ui.add(widgets::ParamSlider::for_param(
-                            &params.slots[active_slot].enabled,
-                            setter,
-                        ));
-                    });
-
-                    // ── Decay-envelope visualiser ────────────────────────────
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Impulse decay").weak());
-                    draw_envelope(ui, &state.envelope, PANEL, GRID, ACCENT);
-
-                    // ── CPU meter ────────────────────────────────────────────
-                    let cpu = f32::from_bits(cpu_meter.load(Ordering::Relaxed));
-                    ui.label(format!("CPU {:.1} %", (cpu * 100.0).clamp(0.0, 999.0)));
-                    ui.separator();
-
-                    // ── Global controls ──────────────────────────────────────
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        egui::Grid::new("fdn-controls")
-                            .num_columns(2)
-                            .spacing(egui::vec2(8.0, 4.0))
-                            .show(ui, |ui| {
-                                let row = |ui: &mut egui::Ui, label: &str, param: &FloatParam| {
-                                    ui.label(label);
-                                    ui.add(widgets::ParamSlider::for_param(param, setter));
-                                    ui.end_row();
-                                };
-                                row(ui, "Decay", &params.decay_s);
-                                row(ui, "Size", &params.size);
-                                row(ui, "Damping", &params.damping);
-                                row(ui, "Diffusion", &params.diffusion);
-                                row(ui, "Mod Depth", &params.mod_depth);
-                                row(ui, "Mod Rate", &params.mod_rate);
-                                row(ui, "Pre-Delay", &params.predelay_ms);
-                                row(ui, "Crossfade", &params.crossfade_ms);
-                                row(ui, "Low Cut", &params.low_cut);
-                                row(ui, "High Cut", &params.high_cut);
-                                row(ui, "Width", &params.width);
-                                row(ui, "Dry", &params.dry_db);
-                                row(ui, "Wet", &params.wet_db);
-                                ui.label("Freeze");
-                                ui.add(widgets::ParamSlider::for_param(&params.freeze, setter));
-                                ui.end_row();
-                            });
-                    });
-                });
-            },
+            self.editor_state.clone(),
+            RepaintNotifier::new(),
+            EguiNiceSettings::default(),
+            app,
         )
     }
 
-    fn initialize(
+    fn activate(
         &mut self,
         _audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        context: &mut impl InitContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         let sample_rate = buffer_config.sample_rate.round().max(1.0) as u32;
         let snapshot = self.params.snapshot();
@@ -735,5 +795,5 @@ impl Vst3Plugin for FdnReverbPlugin {
         &[Vst3SubCategory::Fx, Vst3SubCategory::Reverb];
 }
 
-nih_export_clap!(FdnReverbPlugin);
-nih_export_vst3!(FdnReverbPlugin);
+nice_export_clap!(FdnReverbPlugin);
+nice_export_vst3!(FdnReverbPlugin);

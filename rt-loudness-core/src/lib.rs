@@ -5,7 +5,7 @@
 //!
 //! `rt-loudness-core` is the **algorithmic core** for `rt-loudness-meter` (see
 //! `docs/Roadmap-10-loudness-metering.md`).  It is framework-agnostic — no
-//! plugin format (`nih-plug`, LV2, CLAP, VST3) leaks in — and implements the
+//! plugin format (`nice-plug`, LV2, CLAP, VST3) leaks in — and implements the
 //! ITU-R BS.1770-4 / EBU R128 measurement chain: analysis only, it never
 //! modifies the signal.
 //!

@@ -4,7 +4,7 @@
 //!
 //! `rt-neural-core` provides the **algorithmic core** for running pre-trained
 //! neural amp / pedal models on an audio thread.  It is framework-agnostic —
-//! no plugin format (`nih-plug`, LV2, CLAP, VST3) leaks into this crate.
+//! no plugin format (`nice-plug`, LV2, CLAP, VST3) leaks into this crate.
 //!
 //! The two supported architectures are:
 //!

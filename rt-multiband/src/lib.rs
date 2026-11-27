@@ -3,7 +3,7 @@
 //! # Layout
 //!
 //! Following the sibling `rt-limiter` / `rt-drive` convention, the DSP is
-//! **framework-agnostic** and fully unit-testable; the `nih-plug` wrapper is an
+//! **framework-agnostic** and fully unit-testable; the `nice-plug` wrapper is an
 //! optional thin layer:
 //!
 //! - [`params`] — the [`MultibandParams`](params::MultibandParams) model, its
@@ -15,7 +15,7 @@
 //!   the module docs.)
 //! - [`ui`] — framework-agnostic editor helpers (meter maths, readout
 //!   formatters), `egui`-free and unit-tested.
-//! - `plugin` — the actual `nih-plug` `Plugin` implementation, compiled only
+//! - `plugin` — the actual `nice-plug` `Plugin` implementation, compiled only
 //!   with the **`nih`** feature (`cargo build -p rt-multiband --features nih`).
 //!   The Phase-3 editor (framework still a Phase-3 decision) will land behind a
 //!   `gui` feature later.

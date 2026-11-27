@@ -1,4 +1,4 @@
-//! `nih-plug` wrapper for `rt-spectral` (compiled only with the `nih` feature).
+//! `nice-plug` wrapper for `rt-spectral` (compiled only with the `nih` feature).
 //!
 //! A thin framework layer over the tested, framework-agnostic
 //! [`engine`](crate::engine): it declares the automatable parameters, maps them
@@ -35,9 +35,14 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nih_plug::prelude::*;
+use nice_plug::prelude::*;
 #[cfg(feature = "gui")]
-use nih_plug_egui::{EguiState, create_egui_editor, egui, widgets};
+use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize};
+#[cfg(feature = "gui")]
+use nice_plug_egui::{
+    EguiEditor, EguiEditorState, EguiNiceSettings, NiceEguiApp, RepaintNotifier,
+    create_egui_editor, widgets,
+};
 use rt_spectral_core::{
     ClickParams, CompressParams, DenoiseParams, GateParams, HumParams, SpectralParams,
     TransientParams,
@@ -159,10 +164,6 @@ struct SpectralPluginParams {
     output_gain: FloatParam,
     #[id = "byp"]
     bypass: BoolParam,
-
-    #[cfg(feature = "gui")]
-    #[persist = "editor-state"]
-    editor_state: Arc<EguiState>,
 }
 
 /// Build a `FloatParam` over an inclusive `(min, max)` range.
@@ -270,9 +271,6 @@ impl Default for SpectralPluginParams {
                 .with_unit(" dB"),
             bypass: BoolParam::new("Bypass", false)
                 .with_value_to_string(formatters::v2s_bool_bypass()),
-
-            #[cfg(feature = "gui")]
-            editor_state: EguiState::from_size(620, 720),
         }
     }
 }
@@ -324,12 +322,12 @@ impl SpectralPluginParams {
 pub struct SpectralPlugin {
     params: Arc<SpectralPluginParams>,
     /// Shared with the background-task executor **and** the editor (profile
-    /// overlay); built in `initialize`.
+    /// overlay); built in `activate`.
     controller: Arc<Mutex<Option<SpectralController>>>,
-    /// Audio-thread renderer; built in `initialize`.
+    /// Audio-thread renderer; built in `activate`.
     processor: Option<SpectralProcessor>,
     /// Audio → editor telemetry reader, shared into the `egui` editor closure;
-    /// built in `initialize` (only needed by the editor).
+    /// built in `activate` (only needed by the editor).
     #[cfg(feature = "gui")]
     telemetry: Arc<Mutex<Option<SpectralTelemetry>>>,
 
@@ -344,6 +342,11 @@ pub struct SpectralPlugin {
     /// Host sample rate (`f32` bits) — converts the latency badge to ms.
     #[cfg(feature = "gui")]
     sample_rate_hz: Arc<AtomicU32>,
+
+    /// Editor window size / open flag.  Not persisted: nice-plug leaves the
+    /// window size to the host.
+    #[cfg(feature = "gui")]
+    editor_state: Arc<EguiEditorState>,
 }
 
 impl Default for SpectralPlugin {
@@ -360,6 +363,8 @@ impl Default for SpectralPlugin {
             latency_samples: Arc::new(AtomicU32::new(0)),
             #[cfg(feature = "gui")]
             sample_rate_hz: Arc::new(AtomicU32::new(48_000.0f32.to_bits())),
+            #[cfg(feature = "gui")]
+            editor_state: EguiEditorState::from_size(EDITOR_SIZE, 1.0),
         }
     }
 }
@@ -717,6 +722,250 @@ fn draw_meter_bar(
     });
 }
 
+/// Initial editor window size, in logical pixels.
+#[cfg(feature = "gui")]
+const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(620.0, 720.0);
+
+/// The egui editor: the handles shared with the audio thread plus the
+/// display state.  Created once in [`Plugin::editor`] and kept across window
+/// close / re-open.
+#[cfg(feature = "gui")]
+pub struct SpectralEditor {
+    params: Arc<SpectralPluginParams>,
+    telemetry: Arc<Mutex<Option<SpectralTelemetry>>>,
+    controller: Arc<Mutex<Option<SpectralController>>>,
+    latency_samples: Arc<AtomicU32>,
+    sample_rate_hz: Arc<AtomicU32>,
+    /// Host GUI context for parameter edits; `Some` only while the window is open.
+    gui_context: Option<GuiContext>,
+    state: SpectralEditorState,
+}
+
+#[cfg(feature = "gui")]
+impl NiceEguiApp for SpectralEditor {
+    fn build(
+        &mut self,
+        _egui_ctx: egui::Context,
+        nice_gui_ctx: GuiContext,
+        _frame: &mut nice_plug_egui::Frame,
+    ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
+        self.gui_context = Some(nice_gui_ctx);
+        Ok(())
+    }
+
+    fn editor_closed(&mut self) {
+        self.gui_context = None;
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut nice_plug_egui::Frame) {
+        use egui::Color32;
+
+        // Teal accent for a spectral / restoration plugin.
+        const ACCENT: Color32 = Color32::from_rgb(0x35, 0xc9, 0xb0);
+        const PROFILE: Color32 = Color32::from_rgb(0xff, 0x9a, 0x3d);
+        const PANEL: Color32 = Color32::from_rgb(0x14, 0x16, 0x1a);
+        const GRID: Color32 = Color32::from_rgb(0x2a, 0x2e, 0x36);
+        const BAR_BG: Color32 = Color32::from_rgb(0x22, 0x25, 0x2b);
+        const GR_COLOR: Color32 = Color32::from_rgb(0xd8, 0x6a, 0x4a);
+
+        let Some(gui_context) = self.gui_context.as_ref() else {
+            return;
+        };
+        let setter = &gui_context.param_setter();
+        let state = &mut self.state;
+        let params = &self.params;
+        let telemetry = &self.telemetry;
+        let controller = &self.controller;
+        let latency_samples = &self.latency_samples;
+        let sample_rate_hz = &self.sample_rate_hz;
+
+        // ── 1. Pull the freshest audio-thread telemetry. ──
+        let mut spectrum_db = vec![DISPLAY_FLOOR_DB; SPECTROGRAM_BINS];
+        let mut meters = rt_spectral_core::EngineMeters::default();
+        let mut learning = false;
+        let mut progress = 0.0f32;
+        if let Ok(mut guard) = telemetry.lock()
+            && let Some(tele) = guard.as_mut()
+        {
+            let frame = tele.latest();
+            state.spectrogram.push_column(&frame.spectrum);
+            for (dst, &magnitude) in spectrum_db.iter_mut().zip(&frame.spectrum) {
+                *dst = magnitude_to_db(magnitude, DISPLAY_FLOOR_DB);
+            }
+            meters = frame.meters;
+            learning = frame.learning;
+            progress = frame.learn_progress;
+        }
+
+        // ── 2. Momentary Learn state machine (button → param edge). ──
+        if let LearnUi::Release = state_learn_phase(state, learning) {
+            setter.begin_set_parameter(&params.learn);
+            setter.set_parameter(&params.learn, false);
+            setter.end_set_parameter(&params.learn);
+        }
+
+        // ── 3. Noise-profile overlay (editor-thread lock, never RT). ──
+        let mut profile_db: Vec<f32> = Vec::new();
+        if let Ok(guard) = controller.try_lock()
+            && let Some(ctrl) = guard.as_ref()
+        {
+            let mags: Vec<f32> = ctrl.profile_power().iter().map(|&p| p.sqrt()).collect();
+            let mut downsampled = vec![0.0f32; SPECTROGRAM_BINS];
+            downsample_log(&mags, &mut downsampled);
+            if downsampled.iter().any(|&m| m > 0.0) {
+                profile_db = downsampled
+                    .iter()
+                    .map(|&m| magnitude_to_db(m, DISPLAY_FLOOR_DB))
+                    .collect();
+            }
+        }
+
+        // Feed the display-smoothed meters.
+        let in_level = state.input_meter.push(meters.input_db);
+        let out_level = state.output_meter.push(meters.output_db);
+        let gr_dn = state.gr_denoise.push(meters.gr_denoise_db);
+        let gr_gt = state.gr_gate.push(meters.gr_gate_db);
+        let gr_cp = state.gr_compress.push(meters.gr_compress_db);
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            // ── Header ────────────────────────────────────────────
+            ui.horizontal(|ui| {
+                ui.heading("RT Spectral");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
+                    ui.label("Bypass");
+                });
+            });
+            ui.separator();
+
+            // ── Spectrogram (time × frequency heat-map) ───────────
+            let image = build_spectrogram_image(&state.spectrogram);
+            match &mut state.texture {
+                Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
+                none => {
+                    *none = Some(ui.ctx().load_texture(
+                        "spectrogram",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            let (rect, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), 170.0),
+                egui::Sense::hover(),
+            );
+            if let Some(handle) = &state.texture {
+                ui.painter().image(
+                    handle.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+
+            // ── Spectrum + noise-profile overlay ──────────────────
+            ui.add_space(4.0);
+            draw_spectrum(ui, &spectrum_db, &profile_db, PANEL, GRID, ACCENT, PROFILE);
+
+            // ── Meters: input / output / per-operator GR ──────────
+            ui.separator();
+            let level_frac = |db: f32| db_to_intensity(db, DISPLAY_FLOOR_DB, DISPLAY_CEIL_DB);
+            let gr_frac = |db: f32| (-db / 24.0).clamp(0.0, 1.0);
+            draw_meter_bar(
+                ui,
+                "In",
+                &format_db(in_level, DISPLAY_FLOOR_DB),
+                level_frac(in_level),
+                ACCENT,
+                BAR_BG,
+            );
+            draw_meter_bar(
+                ui,
+                "Out",
+                &format_db(out_level, DISPLAY_FLOOR_DB),
+                level_frac(out_level),
+                ACCENT,
+                BAR_BG,
+            );
+            draw_meter_bar(
+                ui,
+                "GR Dn",
+                &format_db(gr_dn, -120.0),
+                gr_frac(gr_dn),
+                GR_COLOR,
+                BAR_BG,
+            );
+            draw_meter_bar(
+                ui,
+                "GR Gt",
+                &format_db(gr_gt, -120.0),
+                gr_frac(gr_gt),
+                GR_COLOR,
+                BAR_BG,
+            );
+            draw_meter_bar(
+                ui,
+                "GR Cp",
+                &format_db(gr_cp, -120.0),
+                gr_frac(gr_cp),
+                GR_COLOR,
+                BAR_BG,
+            );
+
+            // ── Per-mode enable indicators ────────────────────────
+            ui.separator();
+            ui.horizontal(|ui| {
+                let indicator = |ui: &mut egui::Ui, name: &str, on: bool| {
+                    let colour = if on { ACCENT } else { GRID };
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.0, colour);
+                    ui.label(name);
+                };
+                indicator(ui, "Denoise", params.denoise.enabled.value());
+                indicator(ui, "Gate", params.gate.enabled.value());
+                indicator(ui, "Comp", params.compress.enabled.value());
+                indicator(ui, "Hum", params.hum.enabled.value());
+                indicator(ui, "Click", params.click.enabled.value());
+            });
+
+            // ── Learn + latency badge ─────────────────────────────
+            ui.separator();
+            ui.horizontal(|ui| {
+                let learn_button = ui.add_enabled(!learning, egui::Button::new("Learn"));
+                if learn_button.clicked() {
+                    setter.begin_set_parameter(&params.learn);
+                    setter.set_parameter(&params.learn, true);
+                    setter.end_set_parameter(&params.learn);
+                    state.learn_phase = 1;
+                }
+                if learning {
+                    ui.add(egui::ProgressBar::new(progress).desired_width(120.0));
+                } else {
+                    ui.label("idle");
+                }
+                ui.add(widgets::ParamSlider::for_param(&params.learn_ms, setter));
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let samples = latency_samples.load(Ordering::Relaxed) as usize;
+                    let rate = f32::from_bits(sample_rate_hz.load(Ordering::Relaxed));
+                    ui.label(
+                        egui::RichText::new(format_latency_ms(latency_ms(samples, rate)))
+                            .color(ACCENT),
+                    );
+                    ui.label("Latency");
+                });
+            });
+
+            // ── Operator controls ─────────────────────────────────
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                operator_controls(ui, setter, params);
+            });
+        });
+    }
+}
+
 impl Plugin for SpectralPlugin {
     const NAME: &'static str = "RT Spectral";
     const VENDOR: &'static str = "Sébastien Lundi";
@@ -741,6 +990,10 @@ impl Plugin for SpectralPlugin {
     const MIDI_INPUT: MidiConfig = MidiConfig::None;
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
+    #[cfg(feature = "gui")]
+    type Editor = EguiEditor<SpectralEditor>;
+    #[cfg(not(feature = "gui"))]
+    type Editor = ();
     type SysExMessage = ();
     type BackgroundTask = SpectralTask;
 
@@ -749,215 +1002,21 @@ impl Plugin for SpectralPlugin {
     }
 
     #[cfg(feature = "gui")]
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        use egui::Color32;
-
-        // Teal accent for a spectral / restoration plugin.
-        const ACCENT: Color32 = Color32::from_rgb(0x35, 0xc9, 0xb0);
-        const PROFILE: Color32 = Color32::from_rgb(0xff, 0x9a, 0x3d);
-        const PANEL: Color32 = Color32::from_rgb(0x14, 0x16, 0x1a);
-        const GRID: Color32 = Color32::from_rgb(0x2a, 0x2e, 0x36);
-        const BAR_BG: Color32 = Color32::from_rgb(0x22, 0x25, 0x2b);
-        const GR_COLOR: Color32 = Color32::from_rgb(0xd8, 0x6a, 0x4a);
-
-        let params = self.params.clone();
-        let telemetry = self.telemetry.clone();
-        let controller = self.controller.clone();
-        let latency_samples = self.latency_samples.clone();
-        let sample_rate_hz = self.sample_rate_hz.clone();
-
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        let app = SpectralEditor {
+            params: self.params.clone(),
+            telemetry: self.telemetry.clone(),
+            controller: self.controller.clone(),
+            latency_samples: self.latency_samples.clone(),
+            sample_rate_hz: self.sample_rate_hz.clone(),
+            gui_context: None,
+            state: SpectralEditorState::new(),
+        };
         create_egui_editor(
-            self.params.editor_state.clone(),
-            SpectralEditorState::new(),
-            |_ctx, _state| {},
-            move |ctx, setter, state| {
-                // ── 1. Pull the freshest audio-thread telemetry. ──
-                let mut spectrum_db = vec![DISPLAY_FLOOR_DB; SPECTROGRAM_BINS];
-                let mut meters = rt_spectral_core::EngineMeters::default();
-                let mut learning = false;
-                let mut progress = 0.0f32;
-                if let Ok(mut guard) = telemetry.lock() {
-                    if let Some(tele) = guard.as_mut() {
-                        let frame = tele.latest();
-                        state.spectrogram.push_column(&frame.spectrum);
-                        for (dst, &magnitude) in spectrum_db.iter_mut().zip(&frame.spectrum) {
-                            *dst = magnitude_to_db(magnitude, DISPLAY_FLOOR_DB);
-                        }
-                        meters = frame.meters;
-                        learning = frame.learning;
-                        progress = frame.learn_progress;
-                    }
-                }
-
-                // ── 2. Momentary Learn state machine (button → param edge). ──
-                if let LearnUi::Release = state_learn_phase(state, learning) {
-                    setter.begin_set_parameter(&params.learn);
-                    setter.set_parameter(&params.learn, false);
-                    setter.end_set_parameter(&params.learn);
-                }
-
-                // ── 3. Noise-profile overlay (editor-thread lock, never RT). ──
-                let mut profile_db: Vec<f32> = Vec::new();
-                if let Ok(guard) = controller.try_lock() {
-                    if let Some(ctrl) = guard.as_ref() {
-                        let mags: Vec<f32> =
-                            ctrl.profile_power().iter().map(|&p| p.sqrt()).collect();
-                        let mut downsampled = vec![0.0f32; SPECTROGRAM_BINS];
-                        downsample_log(&mags, &mut downsampled);
-                        if downsampled.iter().any(|&m| m > 0.0) {
-                            profile_db = downsampled
-                                .iter()
-                                .map(|&m| magnitude_to_db(m, DISPLAY_FLOOR_DB))
-                                .collect();
-                        }
-                    }
-                }
-
-                // Feed the display-smoothed meters.
-                let in_level = state.input_meter.push(meters.input_db);
-                let out_level = state.output_meter.push(meters.output_db);
-                let gr_dn = state.gr_denoise.push(meters.gr_denoise_db);
-                let gr_gt = state.gr_gate.push(meters.gr_gate_db);
-                let gr_cp = state.gr_compress.push(meters.gr_compress_db);
-
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    // ── Header ────────────────────────────────────────────
-                    ui.horizontal(|ui| {
-                        ui.heading("RT Spectral");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
-                            ui.label("Bypass");
-                        });
-                    });
-                    ui.separator();
-
-                    // ── Spectrogram (time × frequency heat-map) ───────────
-                    let image = build_spectrogram_image(&state.spectrogram);
-                    match &mut state.texture {
-                        Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
-                        none => {
-                            *none = Some(ctx.load_texture(
-                                "spectrogram",
-                                image,
-                                egui::TextureOptions::LINEAR,
-                            ));
-                        }
-                    }
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 170.0),
-                        egui::Sense::hover(),
-                    );
-                    if let Some(handle) = &state.texture {
-                        ui.painter().image(
-                            handle.id(),
-                            rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    }
-
-                    // ── Spectrum + noise-profile overlay ──────────────────
-                    ui.add_space(4.0);
-                    draw_spectrum(ui, &spectrum_db, &profile_db, PANEL, GRID, ACCENT, PROFILE);
-
-                    // ── Meters: input / output / per-operator GR ──────────
-                    ui.separator();
-                    let level_frac =
-                        |db: f32| db_to_intensity(db, DISPLAY_FLOOR_DB, DISPLAY_CEIL_DB);
-                    let gr_frac = |db: f32| (-db / 24.0).clamp(0.0, 1.0);
-                    draw_meter_bar(
-                        ui,
-                        "In",
-                        &format_db(in_level, DISPLAY_FLOOR_DB),
-                        level_frac(in_level),
-                        ACCENT,
-                        BAR_BG,
-                    );
-                    draw_meter_bar(
-                        ui,
-                        "Out",
-                        &format_db(out_level, DISPLAY_FLOOR_DB),
-                        level_frac(out_level),
-                        ACCENT,
-                        BAR_BG,
-                    );
-                    draw_meter_bar(
-                        ui,
-                        "GR Dn",
-                        &format_db(gr_dn, -120.0),
-                        gr_frac(gr_dn),
-                        GR_COLOR,
-                        BAR_BG,
-                    );
-                    draw_meter_bar(
-                        ui,
-                        "GR Gt",
-                        &format_db(gr_gt, -120.0),
-                        gr_frac(gr_gt),
-                        GR_COLOR,
-                        BAR_BG,
-                    );
-                    draw_meter_bar(
-                        ui,
-                        "GR Cp",
-                        &format_db(gr_cp, -120.0),
-                        gr_frac(gr_cp),
-                        GR_COLOR,
-                        BAR_BG,
-                    );
-
-                    // ── Per-mode enable indicators ────────────────────────
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        let indicator = |ui: &mut egui::Ui, name: &str, on: bool| {
-                            let colour = if on { ACCENT } else { GRID };
-                            let (dot, _) = ui
-                                .allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 4.0, colour);
-                            ui.label(name);
-                        };
-                        indicator(ui, "Denoise", params.denoise.enabled.value());
-                        indicator(ui, "Gate", params.gate.enabled.value());
-                        indicator(ui, "Comp", params.compress.enabled.value());
-                        indicator(ui, "Hum", params.hum.enabled.value());
-                        indicator(ui, "Click", params.click.enabled.value());
-                    });
-
-                    // ── Learn + latency badge ─────────────────────────────
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        let learn_button = ui.add_enabled(!learning, egui::Button::new("Learn"));
-                        if learn_button.clicked() {
-                            setter.begin_set_parameter(&params.learn);
-                            setter.set_parameter(&params.learn, true);
-                            setter.end_set_parameter(&params.learn);
-                            state.learn_phase = 1;
-                        }
-                        if learning {
-                            ui.add(egui::ProgressBar::new(progress).desired_width(120.0));
-                        } else {
-                            ui.label("idle");
-                        }
-                        ui.add(widgets::ParamSlider::for_param(&params.learn_ms, setter));
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let samples = latency_samples.load(Ordering::Relaxed) as usize;
-                            let rate = f32::from_bits(sample_rate_hz.load(Ordering::Relaxed));
-                            ui.label(
-                                egui::RichText::new(format_latency_ms(latency_ms(samples, rate)))
-                                    .color(ACCENT),
-                            );
-                            ui.label("Latency");
-                        });
-                    });
-
-                    // ── Operator controls ─────────────────────────────────
-                    ui.separator();
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        operator_controls(ui, setter, &params);
-                    });
-                });
-            },
+            self.editor_state.clone(),
+            RepaintNotifier::new(),
+            EguiNiceSettings::default(),
+            app,
         )
     }
 
@@ -976,11 +1035,11 @@ impl Plugin for SpectralPlugin {
         })
     }
 
-    fn initialize(
+    fn activate(
         &mut self,
         audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        context: &mut impl InitContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         let sample_rate = buffer_config.sample_rate.round().max(1.0) as u32;
         let max_block = (buffer_config.max_buffer_size as usize).max(1);
@@ -1082,5 +1141,5 @@ impl Vst3Plugin for SpectralPlugin {
         &[Vst3SubCategory::Fx, Vst3SubCategory::Restoration];
 }
 
-nih_export_clap!(SpectralPlugin);
-nih_export_vst3!(SpectralPlugin);
+nice_export_clap!(SpectralPlugin);
+nice_export_vst3!(SpectralPlugin);

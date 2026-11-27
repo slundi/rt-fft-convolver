@@ -4,7 +4,7 @@
 //!
 //! `rt-limiter-core` is the **algorithmic core** for `rt-limiter` (see
 //! `docs/Roadmap-07-true-peak-limiter.md`).  It is framework-agnostic — no
-//! plugin format (`nih-plug`, LV2, CLAP, VST3) leaks in — and reusable by any
+//! plugin format (`nice-plug`, LV2, CLAP, VST3) leaks in — and reusable by any
 //! host that needs transparent true-peak limiting or loudness maximising.
 //!
 //! The full feed-forward signal chain (Phase 0 topology) is assembled by

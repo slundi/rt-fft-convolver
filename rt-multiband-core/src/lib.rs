@@ -4,7 +4,7 @@
 //!
 //! `rt-multiband-core` is the **algorithmic core** for `rt-multiband` (see
 //! `docs/Roadmap-11-multiband-compressor.md`).  It is framework-agnostic — no
-//! plugin format (`nih-plug`, LV2, CLAP, VST3) leaks in — and is the v1,
+//! plugin format (`nice-plug`, LV2, CLAP, VST3) leaks in — and is the v1,
 //! zero-latency, IIR, fixed-4-band core the Phase 0 decisions settled on.
 //!
 //! The signal path (Phase 0 topology) is assembled by [`MultibandEngine`]:

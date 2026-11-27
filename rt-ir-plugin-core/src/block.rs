@@ -135,7 +135,7 @@ impl<P: BlockProcessor> DirectBlockAdapter<P> {
     }
 
     /// Process a host buffer **in place**, one slice per channel.  Accepts
-    /// any length — feed it `nih_plug::buffer::Buffer::as_slice` directly.
+    /// any length — feed it `nice_plug::buffer::Buffer::as_slice` directly.
     ///
     /// **Real-time safe** — no allocation.
     pub fn process_buffer(&mut self, channels: &mut [&mut [f32]], params: &P::Params) {
@@ -222,7 +222,7 @@ impl<P: BlockProcessor> BufferedBlockAdapter<P> {
     }
 
     /// Process a host buffer **in place**, one slice per channel.  Accepts
-    /// any length — feed it `nih_plug::buffer::Buffer::as_slice` directly.
+    /// any length — feed it `nice_plug::buffer::Buffer::as_slice` directly.
     ///
     /// Walks the buffer in segments ending at the next block boundary: each
     /// segment is staged (before being overwritten), replaced by the matching

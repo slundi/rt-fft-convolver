@@ -5,7 +5,7 @@
 //!
 //! `rt-spectral-core` is the **algorithmic core** for `rt-spectral` (see
 //! `docs/Roadmap-04-spectral-processing.md`).  It is framework-agnostic — no
-//! plugin format (`nih-plug`, LV2, CLAP, VST3) leaks into this crate — and
+//! plugin format (`nice-plug`, LV2, CLAP, VST3) leaks into this crate — and
 //! builds on the shared real-time primitives re-exported from the root
 //! `rt-fft-convolver` crate (`Ring`, `FftHandler`, `DenormalGuard`, the
 //! dB/linear gain helpers).

@@ -13,7 +13,7 @@
 //! ```
 //!
 //! Two `f32` of state per parameter, one multiply-add per sample — RT-safe.
-//! (nih-plug's own `Smoother` still handles wrapper-level parameter smoothing
+//! (nice-plug's own `Smoother` still handles wrapper-level parameter smoothing
 //! in Phase 2; this is the core-side ramp for values that feed coefficient
 //! math.)
 

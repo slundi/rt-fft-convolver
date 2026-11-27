@@ -5,7 +5,7 @@
 //!   pitch-shifted voice per note, simultaneously.
 //! - [`held_note_deterministically_triggers_its_voice`] — the harmoniser is
 //!   silent until a note is held, then the note's voice appears (deterministic
-//!   timing; sub-block sample placement is a nih-plug host concern).
+//!   timing; sub-block sample placement is a nice-plug host concern).
 //! - [`releasing_one_chord_note_keeps_the_rest`] — note-off removes exactly the
 //!   released voice.
 //! - [`denormal_guard_flushes_silence_to_zero`] — the FTZ guard is active on the

@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// is reserved when the concrete shifter is constructed (off-RT).
 pub trait Shifter {
     /// Algorithmic latency in samples the shifter introduces between input and
-    /// output.  The host reports this via `nih_plug::latency_samples()` so
+    /// output.  The host reports this via `nice_plug` `set_latency_samples()` so
     /// other tracks can be delay-compensated.  Constant for a given
     /// construction / FFT size.
     fn latency_samples(&self) -> usize;

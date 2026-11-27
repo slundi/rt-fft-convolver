@@ -1,4 +1,4 @@
-//! `nih-plug` wrapper for `rt-pitch` (compiled only with the `nih` feature).
+//! `nice-plug` wrapper for `rt-pitch` (compiled only with the `nih` feature).
 //!
 //! A thin framework layer over the tested, framework-agnostic
 //! [`engine`](crate::engine): it declares the automatable parameters, routes
@@ -7,7 +7,7 @@
 //!
 //! # Threading
 //!
-//! - The [`PitchController`] lives behind a `Mutex` shared with the `nih-plug`
+//! - The [`PitchController`] lives behind a `Mutex` shared with the `nice-plug`
 //!   background-task executor.  Rebuilding the shifter voices (which
 //!   reallocates FFT plans) happens there, never on the audio thread.
 //! - `process()` polls the lock-free handoff for freshly-built voices, applies
@@ -21,11 +21,11 @@
 //! - **CC** control of `Current Preset` / `Interval N` (whammy-pedal-style
 //!   bends) is provided by exposing every continuous control as an automatable
 //!   parameter, which hosts bind to any MIDI CC (host-side MIDI learn) — the
-//!   idiomatic `nih-plug` path.
+//!   idiomatic `nice-plug` path.
 //!
 //! # Phase-3/4 follow-ups
 //!
-//! - `nih-plug-egui` editor (preset rack, pitch-trajectory display, latency
+//! - `nice-plug-egui` editor (preset rack, pitch-trajectory display, latency
 //!   badge, MIDI activity) — Phase 3.
 //! - MIDI note-in → chase target pitch — Phase 2 optional leftover.
 //! - `lv2lint` / `clap-validator` / `pluginval` host validation — Phase 4.
@@ -34,9 +34,14 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nih_plug::prelude::*;
+use nice_plug::prelude::*;
 #[cfg(feature = "gui")]
-use nih_plug_egui::{EguiState, create_egui_editor, egui, widgets};
+use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize};
+#[cfg(feature = "gui")]
+use nice_plug_egui::{
+    EguiEditor, EguiEditorState, EguiNiceSettings, NiceEguiApp, RepaintNotifier,
+    create_egui_editor, widgets,
+};
 use rt_ir_plugin_core::program_to_slot;
 use rt_pitch_core::{FormantMethod, NUM_PRESETS};
 
@@ -63,7 +68,7 @@ pub enum PitchTask {
     ApplyStructural(PitchParams),
 }
 
-/// `nih-plug` algorithm enum, mirroring [`Algorithm`].
+/// `nice-plug` algorithm enum, mirroring [`Algorithm`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 enum AlgorithmParam {
     #[name = "Smooth"]
@@ -84,7 +89,7 @@ impl AlgorithmParam {
     }
 }
 
-/// `nih-plug` quality enum, mirroring [`Quality`].
+/// `nice-plug` quality enum, mirroring [`Quality`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 enum QualityParam {
     #[name = "Live (512)"]
@@ -105,7 +110,7 @@ impl QualityParam {
     }
 }
 
-/// `nih-plug` formant-method enum, mirroring [`FormantMethod`].
+/// `nice-plug` formant-method enum, mirroring [`FormantMethod`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 enum FormantParam {
     #[name = "Cepstral"]
@@ -127,7 +132,7 @@ impl FormantParam {
 }
 
 /// One preset slot's automatable controls (interval + enabled).  Nested as an
-/// array so `nih-plug` auto-suffixes the ids (`interval1`, `enabled1`, …).
+/// array so `nice-plug` auto-suffixes the ids (`interval1`, `enabled1`, …).
 #[derive(Params)]
 struct PresetParams {
     #[id = "interval"]
@@ -182,10 +187,6 @@ struct PitchPluginParams {
     dry_delay_compensation: BoolParam,
     #[id = "byp"]
     bypass: BoolParam,
-
-    #[cfg(feature = "gui")]
-    #[persist = "editor-state"]
-    editor_state: Arc<EguiState>,
 }
 
 impl Default for PitchPluginParams {
@@ -241,8 +242,6 @@ impl Default for PitchPluginParams {
             ),
             bypass: BoolParam::new("Bypass", false)
                 .with_value_to_string(formatters::v2s_bool_bypass()),
-            #[cfg(feature = "gui")]
-            editor_state: EguiState::from_size(560, 520),
         }
     }
 }
@@ -282,9 +281,9 @@ impl PitchPluginParams {
 /// The pitch plugin instance.
 pub struct PitchPlugin {
     params: Arc<PitchPluginParams>,
-    /// Shared with the background-task executor; built in `initialize`.
+    /// Shared with the background-task executor; built in `activate`.
     controller: Arc<Mutex<Option<PitchController>>>,
-    /// Audio-thread renderer; built in `initialize`.
+    /// Audio-thread renderer; built in `activate`.
     processor: Option<PitchProcessor>,
 
     /// Active MIDI Program-Change preset override, or [`NO_OVERRIDE`].
@@ -306,6 +305,11 @@ pub struct PitchPlugin {
     sample_rate_hz: Arc<AtomicU32>,
     /// Last MIDI-activity code (see `MIDI_*`) — the header LED.
     midi_code: Arc<AtomicU32>,
+
+    /// Editor window size / open flag.  Not persisted: nice-plug leaves the
+    /// window size to the host.
+    #[cfg(feature = "gui")]
+    editor_state: Arc<EguiEditorState>,
 }
 
 impl Default for PitchPlugin {
@@ -323,11 +327,13 @@ impl Default for PitchPlugin {
             latency_samples: Arc::new(AtomicU32::new(0)),
             sample_rate_hz: Arc::new(AtomicU32::new(48_000.0f32.to_bits())),
             midi_code: Arc::new(AtomicU32::new(MIDI_NONE)),
+            #[cfg(feature = "gui")]
+            editor_state: EguiEditorState::from_size(EDITOR_SIZE, 1.0),
         }
     }
 }
 
-/// Per-frame editor state owned by the egui closure.
+/// Per-frame editor state owned by the egui app.
 #[cfg(feature = "gui")]
 struct PitchEditorState {
     trajectory: PitchTrajectory,
@@ -421,6 +427,203 @@ fn draw_trajectory(
         .add(egui::Shape::line(points, egui::Stroke::new(2.0, accent)));
 }
 
+/// Initial editor window size, in logical pixels.
+#[cfg(feature = "gui")]
+const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(560.0, 520.0);
+
+/// The egui editor: the handles shared with the audio thread plus the
+/// display state.  Created once in [`Plugin::editor`] and kept across window
+/// close / re-open.
+#[cfg(feature = "gui")]
+pub struct PitchEditor {
+    params: Arc<PitchPluginParams>,
+    pitch_semitones: Arc<AtomicU32>,
+    latency_samples: Arc<AtomicU32>,
+    sample_rate_hz: Arc<AtomicU32>,
+    midi_code: Arc<AtomicU32>,
+    /// Host GUI context for parameter edits; `Some` only while the window is open.
+    gui_context: Option<GuiContext>,
+    state: PitchEditorState,
+}
+
+#[cfg(feature = "gui")]
+impl NiceEguiApp for PitchEditor {
+    fn build(
+        &mut self,
+        _egui_ctx: egui::Context,
+        nice_gui_ctx: GuiContext,
+        _frame: &mut nice_plug_egui::Frame,
+    ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
+        self.gui_context = Some(nice_gui_ctx);
+        Ok(())
+    }
+
+    fn editor_closed(&mut self) {
+        self.gui_context = None;
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut nice_plug_egui::Frame) {
+        use egui::Color32;
+
+        // Violet accent for a pitch/harmony plugin.
+        const ACCENT: Color32 = Color32::from_rgb(0xb0, 0x8c, 0xff);
+        const PANEL: Color32 = Color32::from_rgb(0x16, 0x18, 0x1c);
+        const GRID: Color32 = Color32::from_rgb(0x2a, 0x2e, 0x36);
+        const PAD_DISABLED: Color32 = Color32::from_rgb(0x30, 0x30, 0x38);
+        const PAD_FILLED: Color32 = Color32::from_rgb(0x3a, 0x40, 0x52);
+
+        let Some(gui_context) = self.gui_context.as_ref() else {
+            return;
+        };
+        let setter = &gui_context.param_setter();
+        let state = &mut self.state;
+        let params = &self.params;
+        let pitch_semitones = &self.pitch_semitones;
+        let latency_samples = &self.latency_samples;
+        let sample_rate_hz = &self.sample_rate_hz;
+        let midi_code = &self.midi_code;
+
+        // Consume the latest MIDI pulse and decay the LED this frame.
+        let code = midi_code.swap(MIDI_NONE, Ordering::Relaxed);
+        if code != MIDI_NONE {
+            state.midi.trigger(code == MIDI_RECOGNISED);
+        }
+        state.midi.decay(0.08);
+
+        // Feed the trajectory the current output pitch.
+        let target = f32::from_bits(pitch_semitones.load(Ordering::Relaxed));
+        state.trajectory.push(target);
+
+        let current = params.current_preset.value() as usize;
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            // ── Header: name + MIDI LED + bypass ──────────────────
+            ui.horizontal(|ui| {
+                ui.heading("RT Pitch");
+                draw_midi_led(ui, &state.midi);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
+                });
+            });
+            ui.separator();
+
+            // ── Preset rack: 8 pads (2 rows × 4) ──────────────────
+            egui::Grid::new("preset-rack")
+                .num_columns(4)
+                .spacing(egui::vec2(6.0, 6.0))
+                .show(ui, |ui| {
+                    for index in 0..NUM_PRESETS {
+                        let preset = &params.presets[index];
+                        let state = pad_state(true, preset.enabled.value(), index == current);
+                        let fill = match state {
+                            PadState::Active => ACCENT,
+                            PadState::Disabled => PAD_DISABLED,
+                            _ => PAD_FILLED,
+                        };
+                        let label = format!(
+                            "{}\n{}",
+                            index + 1,
+                            format_interval(preset.interval.value())
+                        );
+                        let button =
+                            egui::Button::new(egui::RichText::new(label).color(Color32::WHITE))
+                                .fill(fill)
+                                .min_size(egui::vec2(122.0, 40.0));
+                        if ui.add(button).clicked() {
+                            set_int_param(setter, &params.current_preset, index as i32);
+                        }
+                        if index % 4 == 3 {
+                            ui.end_row();
+                        }
+                    }
+                });
+
+            // ── Selected preset editor ────────────────────────────
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(format!("Preset {}", current + 1));
+                ui.add(widgets::ParamSlider::for_param(
+                    &params.presets[current].interval,
+                    setter,
+                ));
+                ui.add(widgets::ParamSlider::for_param(
+                    &params.presets[current].enabled,
+                    setter,
+                ));
+            });
+
+            // ── Pitch-trajectory plot ─────────────────────────────
+            ui.separator();
+            draw_trajectory(ui, &state.trajectory, PANEL, GRID, ACCENT);
+
+            // ── Latency badge ─────────────────────────────────────
+            let samples = latency_samples.load(Ordering::Relaxed) as usize;
+            let rate = f32::from_bits(sample_rate_hz.load(Ordering::Relaxed));
+            ui.horizontal(|ui| {
+                ui.label("Latency");
+                ui.label(
+                    egui::RichText::new(format_latency_ms(latency_ms(samples, rate))).color(ACCENT),
+                );
+            });
+
+            // ── Global controls ───────────────────────────────────
+            ui.separator();
+            egui::Grid::new("controls").num_columns(2).show(ui, |ui| {
+                let row = |ui: &mut egui::Ui, label: &str, add: &dyn Fn(&mut egui::Ui)| {
+                    ui.label(label);
+                    add(ui);
+                    ui.end_row();
+                };
+                row(ui, "Algorithm", &|ui| {
+                    ui.add(widgets::ParamSlider::for_param(&params.algorithm, setter));
+                });
+                row(ui, "Quality", &|ui| {
+                    ui.add(widgets::ParamSlider::for_param(&params.quality, setter));
+                });
+                row(ui, "Mix", &|ui| {
+                    ui.add(widgets::ParamSlider::for_param(&params.mix, setter));
+                });
+                row(ui, "Crossfade", &|ui| {
+                    ui.add(widgets::ParamSlider::for_param(
+                        &params.crossfade_ms,
+                        setter,
+                    ));
+                });
+                row(ui, "Current Preset", &|ui| {
+                    ui.add(widgets::ParamSlider::for_param(
+                        &params.current_preset,
+                        setter,
+                    ));
+                });
+                row(ui, "Voice 2 Preset", &|ui| {
+                    ui.add(widgets::ParamSlider::for_param(
+                        &params.voice2_preset,
+                        setter,
+                    ));
+                });
+                row(ui, "Dual Voice", &|ui| {
+                    ui.add(widgets::ParamSlider::for_param(&params.dual_voice, setter));
+                });
+                row(ui, "Formant", &|ui| {
+                    ui.add(widgets::ParamSlider::for_param(&params.formant, setter));
+                });
+                row(ui, "Formant Method", &|ui| {
+                    ui.add(widgets::ParamSlider::for_param(
+                        &params.formant_method,
+                        setter,
+                    ));
+                });
+                row(ui, "Dry Delay Comp.", &|ui| {
+                    ui.add(widgets::ParamSlider::for_param(
+                        &params.dry_delay_compensation,
+                        setter,
+                    ));
+                });
+            });
+        });
+    }
+}
+
 impl Plugin for PitchPlugin {
     const NAME: &'static str = "RT Pitch";
     const VENDOR: &'static str = "Sébastien Lundi";
@@ -445,6 +648,10 @@ impl Plugin for PitchPlugin {
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
+    #[cfg(feature = "gui")]
+    type Editor = EguiEditor<PitchEditor>;
+    #[cfg(not(feature = "gui"))]
+    type Editor = ();
     type SysExMessage = ();
     type BackgroundTask = PitchTask;
 
@@ -453,169 +660,21 @@ impl Plugin for PitchPlugin {
     }
 
     #[cfg(feature = "gui")]
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        use egui::Color32;
-
-        // Violet accent for a pitch/harmony plugin.
-        const ACCENT: Color32 = Color32::from_rgb(0xb0, 0x8c, 0xff);
-        const PANEL: Color32 = Color32::from_rgb(0x16, 0x18, 0x1c);
-        const GRID: Color32 = Color32::from_rgb(0x2a, 0x2e, 0x36);
-        const PAD_DISABLED: Color32 = Color32::from_rgb(0x30, 0x30, 0x38);
-        const PAD_FILLED: Color32 = Color32::from_rgb(0x3a, 0x40, 0x52);
-
-        let params = self.params.clone();
-        let pitch_semitones = self.pitch_semitones.clone();
-        let latency_samples = self.latency_samples.clone();
-        let sample_rate_hz = self.sample_rate_hz.clone();
-        let midi_code = self.midi_code.clone();
-
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        let app = PitchEditor {
+            params: self.params.clone(),
+            pitch_semitones: self.pitch_semitones.clone(),
+            latency_samples: self.latency_samples.clone(),
+            sample_rate_hz: self.sample_rate_hz.clone(),
+            midi_code: self.midi_code.clone(),
+            gui_context: None,
+            state: PitchEditorState::new(),
+        };
         create_egui_editor(
-            self.params.editor_state.clone(),
-            PitchEditorState::new(),
-            |_ctx, _state| {},
-            move |ctx, setter, state| {
-                // Consume the latest MIDI pulse and decay the LED this frame.
-                let code = midi_code.swap(MIDI_NONE, Ordering::Relaxed);
-                if code != MIDI_NONE {
-                    state.midi.trigger(code == MIDI_RECOGNISED);
-                }
-                state.midi.decay(0.08);
-
-                // Feed the trajectory the current output pitch.
-                let target = f32::from_bits(pitch_semitones.load(Ordering::Relaxed));
-                state.trajectory.push(target);
-
-                let current = params.current_preset.value() as usize;
-
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    // ── Header: name + MIDI LED + bypass ──────────────────
-                    ui.horizontal(|ui| {
-                        ui.heading("RT Pitch");
-                        draw_midi_led(ui, &state.midi);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
-                        });
-                    });
-                    ui.separator();
-
-                    // ── Preset rack: 8 pads (2 rows × 4) ──────────────────
-                    egui::Grid::new("preset-rack")
-                        .num_columns(4)
-                        .spacing(egui::vec2(6.0, 6.0))
-                        .show(ui, |ui| {
-                            for index in 0..NUM_PRESETS {
-                                let preset = &params.presets[index];
-                                let state =
-                                    pad_state(true, preset.enabled.value(), index == current);
-                                let fill = match state {
-                                    PadState::Active => ACCENT,
-                                    PadState::Disabled => PAD_DISABLED,
-                                    _ => PAD_FILLED,
-                                };
-                                let label = format!(
-                                    "{}\n{}",
-                                    index + 1,
-                                    format_interval(preset.interval.value())
-                                );
-                                let button = egui::Button::new(
-                                    egui::RichText::new(label).color(Color32::WHITE),
-                                )
-                                .fill(fill)
-                                .min_size(egui::vec2(122.0, 40.0));
-                                if ui.add(button).clicked() {
-                                    set_int_param(setter, &params.current_preset, index as i32);
-                                }
-                                if index % 4 == 3 {
-                                    ui.end_row();
-                                }
-                            }
-                        });
-
-                    // ── Selected preset editor ────────────────────────────
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(format!("Preset {}", current + 1));
-                        ui.add(widgets::ParamSlider::for_param(
-                            &params.presets[current].interval,
-                            setter,
-                        ));
-                        ui.add(widgets::ParamSlider::for_param(
-                            &params.presets[current].enabled,
-                            setter,
-                        ));
-                    });
-
-                    // ── Pitch-trajectory plot ─────────────────────────────
-                    ui.separator();
-                    draw_trajectory(ui, &state.trajectory, PANEL, GRID, ACCENT);
-
-                    // ── Latency badge ─────────────────────────────────────
-                    let samples = latency_samples.load(Ordering::Relaxed) as usize;
-                    let rate = f32::from_bits(sample_rate_hz.load(Ordering::Relaxed));
-                    ui.horizontal(|ui| {
-                        ui.label("Latency");
-                        ui.label(
-                            egui::RichText::new(format_latency_ms(latency_ms(samples, rate)))
-                                .color(ACCENT),
-                        );
-                    });
-
-                    // ── Global controls ───────────────────────────────────
-                    ui.separator();
-                    egui::Grid::new("controls").num_columns(2).show(ui, |ui| {
-                        let row = |ui: &mut egui::Ui, label: &str, add: &dyn Fn(&mut egui::Ui)| {
-                            ui.label(label);
-                            add(ui);
-                            ui.end_row();
-                        };
-                        row(ui, "Algorithm", &|ui| {
-                            ui.add(widgets::ParamSlider::for_param(&params.algorithm, setter));
-                        });
-                        row(ui, "Quality", &|ui| {
-                            ui.add(widgets::ParamSlider::for_param(&params.quality, setter));
-                        });
-                        row(ui, "Mix", &|ui| {
-                            ui.add(widgets::ParamSlider::for_param(&params.mix, setter));
-                        });
-                        row(ui, "Crossfade", &|ui| {
-                            ui.add(widgets::ParamSlider::for_param(
-                                &params.crossfade_ms,
-                                setter,
-                            ));
-                        });
-                        row(ui, "Current Preset", &|ui| {
-                            ui.add(widgets::ParamSlider::for_param(
-                                &params.current_preset,
-                                setter,
-                            ));
-                        });
-                        row(ui, "Voice 2 Preset", &|ui| {
-                            ui.add(widgets::ParamSlider::for_param(
-                                &params.voice2_preset,
-                                setter,
-                            ));
-                        });
-                        row(ui, "Dual Voice", &|ui| {
-                            ui.add(widgets::ParamSlider::for_param(&params.dual_voice, setter));
-                        });
-                        row(ui, "Formant", &|ui| {
-                            ui.add(widgets::ParamSlider::for_param(&params.formant, setter));
-                        });
-                        row(ui, "Formant Method", &|ui| {
-                            ui.add(widgets::ParamSlider::for_param(
-                                &params.formant_method,
-                                setter,
-                            ));
-                        });
-                        row(ui, "Dry Delay Comp.", &|ui| {
-                            ui.add(widgets::ParamSlider::for_param(
-                                &params.dry_delay_compensation,
-                                setter,
-                            ));
-                        });
-                    });
-                });
-            },
+            self.editor_state.clone(),
+            RepaintNotifier::new(),
+            EguiNiceSettings::default(),
+            app,
         )
     }
 
@@ -634,11 +693,11 @@ impl Plugin for PitchPlugin {
         })
     }
 
-    fn initialize(
+    fn activate(
         &mut self,
         audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        context: &mut impl InitContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         let sample_rate = buffer_config.sample_rate;
         let max_block = (buffer_config.max_buffer_size as usize).max(1);
@@ -758,5 +817,5 @@ impl Vst3Plugin for PitchPlugin {
         &[Vst3SubCategory::Fx, Vst3SubCategory::PitchShift];
 }
 
-nih_export_clap!(PitchPlugin);
-nih_export_vst3!(PitchPlugin);
+nice_export_clap!(PitchPlugin);
+nice_export_vst3!(PitchPlugin);

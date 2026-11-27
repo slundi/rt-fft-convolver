@@ -2,7 +2,7 @@
 //!
 //! [`MultibandParams`] mirrors the Phase-2 control list from
 //! `docs/Roadmap-11-multiband-compressor.md` as a plain `Copy` struct with
-//! documented ranges.  Keeping it free of `nih-plug` (which lives behind the
+//! documented ranges.  Keeping it free of `nice-plug` (which lives behind the
 //! `nih` feature) lets the engine and the control mappings be unit-tested
 //! without the plugin framework.
 //!

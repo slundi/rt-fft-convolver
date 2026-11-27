@@ -3,7 +3,7 @@
 //! # Layout
 //!
 //! Following the sibling `rt-limiter` / `rt-adaptive` convention, the DSP is
-//! **framework-agnostic** and fully unit-testable; the `nih-plug` wrapper is an
+//! **framework-agnostic** and fully unit-testable; the `nice-plug` wrapper is an
 //! optional thin layer:
 //!
 //! - [`params`] — the [`LoudnessParams`](params::LoudnessParams) model with the
@@ -20,16 +20,16 @@
 //!   scrolling short-term [`LoudnessHistory`](ui::LoudnessHistory), the
 //!   [`Compliance`](ui::Compliance) LED classifier, the display histogram, and
 //!   the transport gate), unit-testable without the plugin framework.
-//! - `plugin` — the actual `nih-plug` `Plugin` implementation, compiled only
+//! - `plugin` — the actual `nice-plug` `Plugin` implementation, compiled only
 //!   with the **`nih`** feature (`cargo build -p rt-loudness-meter --features
 //!   nih`).  Analysis-only: audio passes through untouched.  The
-//!   `nih-plug-egui` editor (Phase 3) is behind the **`gui`** feature.
+//!   `nice-plug-egui` editor (Phase 3) is behind the **`gui`** feature.
 //!
 //! # Why no controller / handoff
 //!
 //! Unlike the plugins that rebuild a filter bank on a parameter change, nothing
 //! here reallocates when a control moves: the meter is sized once for the
-//! channel count / sample rate in `initialize`, and every control (`Target`,
+//! channel count / sample rate in `activate`, and every control (`Target`,
 //! `Start/Stop`, `Reset`, `Log`) is applied in place per block.  So there is no
 //! `*Controller` / `ir_handoff` — just a resident [`MeterProcessor`].
 

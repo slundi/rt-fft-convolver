@@ -3,7 +3,7 @@
 //! # Layout
 //!
 //! Following the sibling `rt-ir-cab` convention, the DSP is
-//! **framework-agnostic** and fully unit-testable; the `nih-plug` wrapper
+//! **framework-agnostic** and fully unit-testable; the `nice-plug` wrapper
 //! is an optional thin layer:
 //!
 //! - [`params`] — the [`NeuralAmpParams`](params::NeuralAmpParams) model
@@ -11,7 +11,7 @@
 //! - [`engine`] — [`NeuralAmpController`](engine::NeuralAmpController)
 //!   (off-RT) + [`NeuralAmpProcessor`](engine::NeuralAmpProcessor) (audio
 //!   thread), joined by the lock-free handoff from `rt-ir-plugin-core`.
-//! - `plugin` — the actual `nih-plug` `Plugin` implementation, compiled
+//! - `plugin` — the actual `nice-plug` `Plugin` implementation, compiled
 //!   only with the **`nih`** feature
 //!   (`cargo build -p rt-neural-amp --features nih`).  Kept off the
 //!   default build so `cargo test` / `clippy` stay fast and offline.

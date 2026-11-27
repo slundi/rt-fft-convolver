@@ -1,4 +1,4 @@
-//! `nih-plug` wrapper for `rt-loudness-meter` (compiled only with the `nih`
+//! `nice-plug` wrapper for `rt-loudness-meter` (compiled only with the `nih`
 //! feature).
 //!
 //! A thin framework layer over the tested, framework-agnostic
@@ -20,7 +20,7 @@
 //! # MIDI / footswitch
 //!
 //! `Reset` and `Start/Stop` are automatable `BoolParam`s; a host binds a
-//! footswitch / transport CC to them via MIDI learn (the idiomatic `nih-plug`
+//! footswitch / transport CC to them via MIDI learn (the idiomatic `nice-plug`
 //! path), so no plugin-side MIDI parsing is needed and `MIDI_INPUT` is `None`.
 //!
 //! # Logging threading
@@ -36,9 +36,14 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nih_plug::prelude::*;
+use nice_plug::prelude::*;
 #[cfg(feature = "gui")]
-use nih_plug_egui::{EguiState, create_egui_editor, egui, widgets};
+use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize};
+#[cfg(feature = "gui")]
+use nice_plug_egui::{
+    EguiEditor, EguiEditorState, EguiNiceSettings, NiceEguiApp, RepaintNotifier,
+    create_egui_editor, widgets,
+};
 use parking_lot::Mutex as PlMutex;
 
 use crate::engine::{LogFormat, MeterLogger, MeterProcessor};
@@ -54,7 +59,7 @@ use rt_loudness_core::MeterBroadcast;
 /// How often the off-RT logger samples the broadcast.
 const LOG_PERIOD: Duration = Duration::from_millis(100);
 
-/// `nih-plug` target enum, mirroring [`Target`].
+/// `nice-plug` target enum, mirroring [`Target`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 enum TargetParam {
     #[name = "EBU R128 (−23)"]
@@ -108,10 +113,6 @@ struct LoudnessPluginParams {
     /// editor's file picker).
     #[persist = "log-path"]
     log_path: PlMutex<Option<String>>,
-
-    #[cfg(feature = "gui")]
-    #[persist = "editor-state"]
-    editor_state: Arc<EguiState>,
 }
 
 impl Default for LoudnessPluginParams {
@@ -143,8 +144,6 @@ impl Default for LoudnessPluginParams {
             bypass: BoolParam::new("Bypass", false)
                 .with_value_to_string(formatters::v2s_bool_bypass()),
             log_path: PlMutex::new(None),
-            #[cfg(feature = "gui")]
-            editor_state: EguiState::from_size(520, 640),
         }
     }
 }
@@ -293,7 +292,7 @@ fn draw_histogram(ui: &mut egui::Ui, bins: &[u32]) {
 /// The loudness-meter plugin instance.
 pub struct LoudnessMeterPlugin {
     params: Arc<LoudnessPluginParams>,
-    /// Audio-thread renderer; built in `initialize`.
+    /// Audio-thread renderer; built in `activate`.
     processor: Option<MeterProcessor>,
     /// Shared with the editor / logger; the meter publishes here every block.
     broadcast: Arc<MeterBroadcast>,
@@ -301,6 +300,11 @@ pub struct LoudnessMeterPlugin {
     logger: Arc<PlMutex<Option<MeterLogger>>>,
     /// Last `Log` value, for edge detection.
     last_log_enabled: bool,
+
+    /// Editor window size / open flag.  Not persisted: nice-plug leaves the
+    /// window size to the host.
+    #[cfg(feature = "gui")]
+    editor_state: Arc<EguiEditorState>,
 }
 
 impl Default for LoudnessMeterPlugin {
@@ -311,7 +315,164 @@ impl Default for LoudnessMeterPlugin {
             broadcast: Arc::new(MeterBroadcast::new()),
             logger: Arc::new(PlMutex::new(None)),
             last_log_enabled: false,
+            #[cfg(feature = "gui")]
+            editor_state: EguiEditorState::from_size(EDITOR_SIZE, 1.0),
         }
+    }
+}
+
+/// Initial editor window size, in logical pixels.
+#[cfg(feature = "gui")]
+const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(520.0, 640.0);
+
+/// The egui editor: the handles shared with the audio thread plus the
+/// display state.  Created once in [`Plugin::editor`] and kept across window
+/// close / re-open.
+#[cfg(feature = "gui")]
+pub struct LoudnessMeterEditor {
+    params: Arc<LoudnessPluginParams>,
+    broadcast: Arc<MeterBroadcast>,
+    /// Host GUI context for parameter edits; `Some` only while the window is open.
+    gui_context: Option<GuiContext>,
+    state: LoudnessEditorState,
+}
+
+#[cfg(feature = "gui")]
+impl NiceEguiApp for LoudnessMeterEditor {
+    fn build(
+        &mut self,
+        _egui_ctx: egui::Context,
+        nice_gui_ctx: GuiContext,
+        _frame: &mut nice_plug_egui::Frame,
+    ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
+        self.gui_context = Some(nice_gui_ctx);
+        Ok(())
+    }
+
+    fn editor_closed(&mut self) {
+        self.gui_context = None;
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut nice_plug_egui::Frame) {
+        let Some(gui_context) = self.gui_context.as_ref() else {
+            return;
+        };
+        let setter = &gui_context.param_setter();
+        let state = &mut self.state;
+        let params = &self.params;
+        let broadcast = &self.broadcast;
+
+        let values = broadcast.load();
+
+        // Push short-term into the scrolling history at ~10 Hz (its own
+        // cadence), independent of the editor's repaint rate.
+        let now = std::time::Instant::now();
+        let due = state
+            .last_push
+            .map(|last| now.duration_since(last) >= Duration::from_millis(100))
+            .unwrap_or(true);
+        if due {
+            state.history.push(values.short_term_lufs);
+            state.last_push = Some(now);
+        }
+
+        let thresholds = params.snapshot().thresholds();
+        let led = compliance(
+            values.integrated_lufs,
+            values.true_peak_dbtp,
+            thresholds.target_lufs,
+            thresholds.ceiling_dbtp,
+        );
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            // ── Header: title + compliance LED + bypass ──
+            ui.horizontal(|ui| {
+                ui.heading("RT Loudness Meter");
+                ui.separator();
+                draw_led(ui, led);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
+                });
+            });
+            ui.separator();
+
+            // ── Large numeric readouts ──
+            ui.columns(3, |cols| {
+                draw_readout(
+                    &mut cols[0],
+                    "Momentary",
+                    &format_lufs(values.momentary_lufs),
+                );
+                draw_readout(
+                    &mut cols[1],
+                    "Short-term",
+                    &format_lufs(values.short_term_lufs),
+                );
+                draw_readout(
+                    &mut cols[2],
+                    "Integrated",
+                    &format_lufs(values.integrated_lufs),
+                );
+            });
+            ui.add_space(4.0);
+            ui.columns(4, |cols| {
+                draw_readout(&mut cols[0], "LRA", &format_lu(values.lra_lu));
+                draw_readout(
+                    &mut cols[1],
+                    "True Peak",
+                    &format_dbtp(values.true_peak_dbtp),
+                );
+                draw_readout(
+                    &mut cols[2],
+                    "Sample Peak",
+                    &format_dbfs(values.sample_peak_dbfs),
+                );
+                draw_readout(&mut cols[3], "RMS", &format_dbfs(values.rms_db));
+            });
+            ui.separator();
+
+            // ── Short-term graph + distribution ──
+            ui.label(egui::RichText::new("Short-term (last 60 s)").small().weak());
+            draw_graph(ui, &state.history, thresholds.target_lufs);
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Distribution").small().weak());
+            let bins = histogram_bins(
+                state.history.iter(),
+                GRAPH_FLOOR_LUFS,
+                GRAPH_TOP_LUFS,
+                HISTOGRAM_BINS,
+            );
+            draw_histogram(ui, &bins);
+            ui.separator();
+
+            // ── Controls ──
+            ui.horizontal(|ui| {
+                ui.label("Target");
+                ui.add(widgets::ParamSlider::for_param(&params.target, setter));
+            });
+            if params.target.value() == TargetParam::Custom {
+                ui.horizontal(|ui| {
+                    ui.label("LUFS");
+                    ui.add(widgets::ParamSlider::for_param(
+                        &params.custom_target_lufs,
+                        setter,
+                    ));
+                    ui.label("Ceiling");
+                    ui.add(widgets::ParamSlider::for_param(
+                        &params.custom_target_dbtp,
+                        setter,
+                    ));
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add(widgets::ParamSlider::for_param(&params.running, setter));
+                ui.add(widgets::ParamSlider::for_param(&params.reset, setter));
+                ui.add(widgets::ParamSlider::for_param(&params.log_enabled, setter));
+            });
+
+            // Keep animating even without host automation.
+            ui.ctx().request_repaint();
+        });
     }
 }
 
@@ -340,6 +501,10 @@ impl Plugin for LoudnessMeterPlugin {
     const MIDI_INPUT: MidiConfig = MidiConfig::None;
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
+    #[cfg(feature = "gui")]
+    type Editor = EguiEditor<LoudnessMeterEditor>;
+    #[cfg(not(feature = "gui"))]
+    type Editor = ();
     type SysExMessage = ();
     type BackgroundTask = LogTask;
 
@@ -348,127 +513,18 @@ impl Plugin for LoudnessMeterPlugin {
     }
 
     #[cfg(feature = "gui")]
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        let params = self.params.clone();
-        let broadcast = self.broadcast.clone();
-
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        let app = LoudnessMeterEditor {
+            params: self.params.clone(),
+            broadcast: self.broadcast.clone(),
+            gui_context: None,
+            state: LoudnessEditorState::new(),
+        };
         create_egui_editor(
-            self.params.editor_state.clone(),
-            LoudnessEditorState::new(),
-            |_ctx, _state| {},
-            move |ctx, setter, state| {
-                let values = broadcast.load();
-
-                // Push short-term into the scrolling history at ~10 Hz (its own
-                // cadence), independent of the editor's repaint rate.
-                let now = std::time::Instant::now();
-                let due = state
-                    .last_push
-                    .map(|last| now.duration_since(last) >= Duration::from_millis(100))
-                    .unwrap_or(true);
-                if due {
-                    state.history.push(values.short_term_lufs);
-                    state.last_push = Some(now);
-                }
-
-                let thresholds = params.snapshot().thresholds();
-                let led = compliance(
-                    values.integrated_lufs,
-                    values.true_peak_dbtp,
-                    thresholds.target_lufs,
-                    thresholds.ceiling_dbtp,
-                );
-
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    // ── Header: title + compliance LED + bypass ──
-                    ui.horizontal(|ui| {
-                        ui.heading("RT Loudness Meter");
-                        ui.separator();
-                        draw_led(ui, led);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
-                        });
-                    });
-                    ui.separator();
-
-                    // ── Large numeric readouts ──
-                    ui.columns(3, |cols| {
-                        draw_readout(
-                            &mut cols[0],
-                            "Momentary",
-                            &format_lufs(values.momentary_lufs),
-                        );
-                        draw_readout(
-                            &mut cols[1],
-                            "Short-term",
-                            &format_lufs(values.short_term_lufs),
-                        );
-                        draw_readout(
-                            &mut cols[2],
-                            "Integrated",
-                            &format_lufs(values.integrated_lufs),
-                        );
-                    });
-                    ui.add_space(4.0);
-                    ui.columns(4, |cols| {
-                        draw_readout(&mut cols[0], "LRA", &format_lu(values.lra_lu));
-                        draw_readout(
-                            &mut cols[1],
-                            "True Peak",
-                            &format_dbtp(values.true_peak_dbtp),
-                        );
-                        draw_readout(
-                            &mut cols[2],
-                            "Sample Peak",
-                            &format_dbfs(values.sample_peak_dbfs),
-                        );
-                        draw_readout(&mut cols[3], "RMS", &format_dbfs(values.rms_db));
-                    });
-                    ui.separator();
-
-                    // ── Short-term graph + distribution ──
-                    ui.label(egui::RichText::new("Short-term (last 60 s)").small().weak());
-                    draw_graph(ui, &state.history, thresholds.target_lufs);
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Distribution").small().weak());
-                    let bins = histogram_bins(
-                        state.history.iter(),
-                        GRAPH_FLOOR_LUFS,
-                        GRAPH_TOP_LUFS,
-                        HISTOGRAM_BINS,
-                    );
-                    draw_histogram(ui, &bins);
-                    ui.separator();
-
-                    // ── Controls ──
-                    ui.horizontal(|ui| {
-                        ui.label("Target");
-                        ui.add(widgets::ParamSlider::for_param(&params.target, setter));
-                    });
-                    if params.target.value() == TargetParam::Custom {
-                        ui.horizontal(|ui| {
-                            ui.label("LUFS");
-                            ui.add(widgets::ParamSlider::for_param(
-                                &params.custom_target_lufs,
-                                setter,
-                            ));
-                            ui.label("Ceiling");
-                            ui.add(widgets::ParamSlider::for_param(
-                                &params.custom_target_dbtp,
-                                setter,
-                            ));
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        ui.add(widgets::ParamSlider::for_param(&params.running, setter));
-                        ui.add(widgets::ParamSlider::for_param(&params.reset, setter));
-                        ui.add(widgets::ParamSlider::for_param(&params.log_enabled, setter));
-                    });
-
-                    // Keep animating even without host automation.
-                    ctx.request_repaint();
-                });
-            },
+            self.editor_state.clone(),
+            RepaintNotifier::new(),
+            EguiNiceSettings::default(),
+            app,
         )
     }
 
@@ -499,11 +555,11 @@ impl Plugin for LoudnessMeterPlugin {
         })
     }
 
-    fn initialize(
+    fn activate(
         &mut self,
         audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        context: &mut impl InitContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         let sample_rate = buffer_config.sample_rate as u32;
         let max_block = (buffer_config.max_buffer_size as usize).max(1);
@@ -582,5 +638,5 @@ impl Vst3Plugin for LoudnessMeterPlugin {
         &[Vst3SubCategory::Fx, Vst3SubCategory::Analyzer];
 }
 
-nih_export_clap!(LoudnessMeterPlugin);
-nih_export_vst3!(LoudnessMeterPlugin);
+nice_export_clap!(LoudnessMeterPlugin);
+nice_export_vst3!(LoudnessMeterPlugin);

@@ -4,7 +4,7 @@
 //!
 //! `rt-vox-core` is the **algorithmic core** for `rt-vox` (see
 //! `docs/Roadmap-08-vocoder-harmonizer.md`).  It is framework-agnostic — no
-//! plugin format (`nih-plug`, LV2, CLAP, VST3) leaks into this crate — and
+//! plugin format (`nice-plug`, LV2, CLAP, VST3) leaks into this crate — and
 //! builds on the shared real-time primitives from the root `rt-fft-convolver`
 //! crate (`Ring`, `FftHandler`, `DenormalGuard`) plus the tested pitch-shift /
 //! formant primitives of [`rt_pitch_core`].

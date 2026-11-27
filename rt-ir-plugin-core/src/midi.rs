@@ -10,7 +10,7 @@
 //!   maps the full 0-127 range onto 8 slots.
 //!
 //! These are the framework-agnostic *policy* functions; the plugin feeds them
-//! events decoded from whatever its host delivers (e.g. `nih_plug`'s
+//! events decoded from whatever its host delivers (e.g. `nice_plug`'s
 //! `NoteEvent`).  Host-UI parameter changes route through the same
 //! [`IrSlotBank::request_activation`](crate::slot::IrSlotBank::request_activation)
 //! call the router feeds, so all three sources share one activation path.

@@ -4,7 +4,7 @@
 //!
 //! `rt-adaptive-core` is the **algorithmic core** for `rt-adaptive` (see
 //! `docs/Roadmap-09-adaptive-filters.md`).  It is framework-agnostic — no
-//! plugin format (`nih-plug`, LV2, CLAP, VST3) leaks into this crate — and
+//! plugin format (`nice-plug`, LV2, CLAP, VST3) leaks into this crate — and
 //! builds on the shared real-time primitives from the root `rt-fft-convolver`
 //! crate (`Ring`, `FftHandler`, `DenormalGuard`) plus tested notch / pitch
 //! primitives from the sibling `*-core` crates.

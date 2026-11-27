@@ -1,4 +1,4 @@
-//! `nih-plug` wrapper for `rt-vox` (compiled only with the `nih` feature).
+//! `nice-plug` wrapper for `rt-vox` (compiled only with the `nih` feature).
 //!
 //! A thin framework layer over the tested, framework-agnostic
 //! [`engine`](crate::engine): it declares the automatable parameters, routes
@@ -22,21 +22,27 @@
 //!   ([`MidiConfig::Basic`]).
 //! - **CC** control of `Formant Shift` / per-voice `Interval` is provided by
 //!   exposing every continuous control as an automatable parameter, which hosts
-//!   bind to any MIDI CC (host-side MIDI learn) — the idiomatic `nih-plug` path.
+//!   bind to any MIDI CC (host-side MIDI learn) — the idiomatic `nice-plug` path.
 //!
 //! # Threading
 //!
 //! The [`VoxController`](crate::engine::VoxController) lives behind a `Mutex`
-//! shared with the `nih-plug` background-task executor; rebuilding the vocoder
+//! shared with the `nice-plug` background-task executor; rebuilding the vocoder
 //! (which reallocates FFT buffers) happens there, never on the audio thread.
 
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nih_plug::prelude::*;
+use nice_plug::midi::Key;
+use nice_plug::prelude::*;
 #[cfg(feature = "gui")]
-use nih_plug_egui::{EguiState, create_egui_editor, egui, widgets};
+use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize};
+#[cfg(feature = "gui")]
+use nice_plug_egui::{
+    EguiEditor, EguiEditorState, EguiNiceSettings, NiceEguiApp, RepaintNotifier,
+    create_egui_editor, widgets,
+};
 
 use crate::engine::{VoxController, VoxProcessor};
 use crate::params::{
@@ -63,7 +69,7 @@ pub enum VoxTask {
     ApplyStructural(VoxParams),
 }
 
-/// `nih-plug` mode enum, mirroring [`Mode`].
+/// `nice-plug` mode enum, mirroring [`Mode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 enum ModeParam {
     Vocoder,
@@ -82,7 +88,7 @@ impl ModeParam {
     }
 }
 
-/// `nih-plug` band-count enum, mirroring [`Bands`].
+/// `nice-plug` band-count enum, mirroring [`Bands`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 enum BandsParam {
     #[name = "8"]
@@ -106,7 +112,7 @@ impl BandsParam {
     }
 }
 
-/// `nih-plug` snap-mode enum, mirroring [`SnapMode`].
+/// `nice-plug` snap-mode enum, mirroring [`SnapMode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 enum SnapModeParam {
     Free,
@@ -125,7 +131,7 @@ impl SnapModeParam {
     }
 }
 
-/// `nih-plug` scale-kind enum, mirroring [`ScaleKind`].
+/// `nice-plug` scale-kind enum, mirroring [`ScaleKind`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 enum ScaleKindParam {
     Major,
@@ -147,7 +153,7 @@ impl ScaleKindParam {
     }
 }
 
-/// One harmony voice's automatable controls.  Nested as an array so `nih-plug`
+/// One harmony voice's automatable controls.  Nested as an array so `nice-plug`
 /// auto-suffixes the ids (`vint1`, `vlvl1`, …).
 #[derive(Params)]
 struct VoicePluginParams {
@@ -262,10 +268,6 @@ struct VoxPluginParams {
     dry_delay_compensation: BoolParam,
     #[id = "byp"]
     bypass: BoolParam,
-
-    #[cfg(feature = "gui")]
-    #[persist = "editor-state"]
-    editor_state: Arc<EguiState>,
 }
 
 impl Default for VoxPluginParams {
@@ -358,8 +360,6 @@ impl Default for VoxPluginParams {
             ),
             bypass: BoolParam::new("Bypass", false)
                 .with_value_to_string(formatters::v2s_bool_bypass()),
-            #[cfg(feature = "gui")]
-            editor_state: EguiState::from_size(560, 640),
         }
     }
 }
@@ -402,9 +402,9 @@ impl VoxPluginParams {
 /// The vox plugin instance.
 pub struct VoxPlugin {
     params: Arc<VoxPluginParams>,
-    /// Shared with the background-task executor; built in `initialize`.
+    /// Shared with the background-task executor; built in `activate`.
     controller: Arc<Mutex<Option<VoxController>>>,
-    /// Audio-thread renderer; built in `initialize`.
+    /// Audio-thread renderer; built in `activate`.
     processor: Option<VoxProcessor>,
 
     /// Change detection so we only rebuild on an actual band-count move.
@@ -435,6 +435,11 @@ pub struct VoxPlugin {
     probe_mag: Vec<f32>,
     #[cfg(feature = "gui")]
     probe_env: Vec<f32>,
+
+    /// Editor window size / open flag.  Not persisted: nice-plug leaves the
+    /// window size to the host.
+    #[cfg(feature = "gui")]
+    editor_state: Arc<EguiEditorState>,
 }
 
 impl Default for VoxPlugin {
@@ -466,11 +471,13 @@ impl Default for VoxPlugin {
             probe_mag: vec![0.0; SPECTRUM_DISPLAY_BINS],
             #[cfg(feature = "gui")]
             probe_env: vec![0.0; SPECTRUM_DISPLAY_BINS],
+            #[cfg(feature = "gui")]
+            editor_state: EguiEditorState::from_size(EDITOR_SIZE, 1.0),
         }
     }
 }
 
-/// Per-frame editor state owned by the egui closure.
+/// Per-frame editor state owned by the egui app.
 #[cfg(feature = "gui")]
 struct VoxEditorState {
     midi: MidiActivity,
@@ -571,6 +578,216 @@ fn draw_spectrum(ui: &mut egui::Ui, magnitude: &[f32], envelope: &[f32]) {
     }
 }
 
+/// Initial editor window size, in logical pixels.
+#[cfg(feature = "gui")]
+const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(560.0, 640.0);
+
+/// The egui editor: the handles shared with the audio thread plus the
+/// display state.  Created once in [`Plugin::editor`] and kept across window
+/// close / re-open.
+#[cfg(feature = "gui")]
+pub struct VoxEditor {
+    params: Arc<VoxPluginParams>,
+    detected_hz: Arc<AtomicU32>,
+    detected_confidence: Arc<AtomicU32>,
+    latency_samples: Arc<AtomicU32>,
+    sample_rate_hz: Arc<AtomicU32>,
+    midi_code: Arc<AtomicU32>,
+    spectrum_mag: Arc<Vec<AtomicU32>>,
+    spectrum_env: Arc<Vec<AtomicU32>>,
+    /// Host GUI context for parameter edits; `Some` only while the window is open.
+    gui_context: Option<GuiContext>,
+    state: VoxEditorState,
+}
+
+#[cfg(feature = "gui")]
+impl NiceEguiApp for VoxEditor {
+    fn build(
+        &mut self,
+        _egui_ctx: egui::Context,
+        nice_gui_ctx: GuiContext,
+        _frame: &mut nice_plug_egui::Frame,
+    ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
+        self.gui_context = Some(nice_gui_ctx);
+        Ok(())
+    }
+
+    fn editor_closed(&mut self) {
+        self.gui_context = None;
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut nice_plug_egui::Frame) {
+        let Some(gui_context) = self.gui_context.as_ref() else {
+            return;
+        };
+        let setter = &gui_context.param_setter();
+        let state = &mut self.state;
+        let params = &self.params;
+        let detected_hz = &self.detected_hz;
+        let detected_confidence = &self.detected_confidence;
+        let latency_samples = &self.latency_samples;
+        let sample_rate_hz = &self.sample_rate_hz;
+        let midi_code = &self.midi_code;
+        let spectrum_mag = &self.spectrum_mag;
+        let spectrum_env = &self.spectrum_env;
+
+        // Consume the latest MIDI pulse and decay the LED this frame.
+        if midi_code.swap(MIDI_NONE, Ordering::Relaxed) != MIDI_NONE {
+            state.midi.trigger(true);
+        }
+        state.midi.decay(0.08);
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            // ── Header: name + MIDI LED + bypass ──────────────────
+            ui.horizontal(|ui| {
+                ui.heading("RT Vox");
+                draw_midi_led(ui, &state.midi);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
+                });
+            });
+            ui.separator();
+
+            // ── Mode selector ─────────────────────────────────────
+            ui.horizontal(|ui| {
+                ui.label("Mode");
+                ui.add(widgets::ParamSlider::for_param(&params.mode, setter));
+            });
+
+            // ── Pitch-tracking indicator ──────────────────────────
+            let hz = f32::from_bits(detected_hz.load(Ordering::Relaxed));
+            let confidence = f32::from_bits(detected_confidence.load(Ordering::Relaxed));
+            ui.horizontal(|ui| {
+                ui.monospace(egui::RichText::new(hz_to_note_name(hz)).size(24.0).strong());
+                ui.monospace(format_hz(hz));
+            });
+            draw_bar(
+                ui,
+                "Conf",
+                confidence_fraction(confidence),
+                &format!("{:.0}%", confidence_fraction(confidence) * 100.0),
+            );
+
+            // ── Formant display (magnitude + envelope) ────────────
+            let magnitude: Vec<f32> = spectrum_mag
+                .iter()
+                .map(|slot| f32::from_bits(slot.load(Ordering::Relaxed)))
+                .collect();
+            let envelope: Vec<f32> = spectrum_env
+                .iter()
+                .map(|slot| f32::from_bits(slot.load(Ordering::Relaxed)))
+                .collect();
+            draw_spectrum(
+                ui,
+                &spectral_heights(&magnitude, -60.0),
+                &spectral_heights(&envelope, -60.0),
+            );
+
+            // ── Mode-specific controls ────────────────────────────
+            ui.separator();
+            let control = |ui: &mut egui::Ui, label: &str, add: &dyn Fn(&mut egui::Ui)| {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    add(ui);
+                });
+            };
+            match params.mode.value() {
+                ModeParam::Vocoder => {
+                    control(ui, "Bands", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(&params.bands, setter));
+                    });
+                    control(ui, "Attack", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(&params.attack_ms, setter));
+                    });
+                    control(ui, "Release", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(&params.release_ms, setter));
+                    });
+                    control(ui, "Formant", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(
+                            &params.vocoder_formant_shift,
+                            setter,
+                        ));
+                    });
+                    control(ui, "Sibilance", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(&params.sibilance, setter));
+                        ui.add(widgets::ParamSlider::for_param(
+                            &params.sibilance_amount,
+                            setter,
+                        ));
+                    });
+                }
+                ModeParam::Harmoniser => {
+                    control(ui, "Snap", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(&params.snap_mode, setter));
+                    });
+                    control(ui, "Key", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(&params.key, setter));
+                        ui.add(widgets::ParamSlider::for_param(&params.scale_kind, setter));
+                    });
+                    // Voice grid: one row per harmony voice.
+                    for (index, voice) in params.voices.iter().enumerate() {
+                        ui.separator();
+                        ui.monospace(format!(
+                            "Voice {}: {} · {} · {} · {}",
+                            index + 1,
+                            format_interval(voice.interval.value()),
+                            format_level(voice.level.value()),
+                            format_pan(voice.pan.value()),
+                            format_detune(voice.detune.value()),
+                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(widgets::ParamSlider::for_param(&voice.enabled, setter));
+                            ui.add(widgets::ParamSlider::for_param(&voice.interval, setter));
+                            ui.add(widgets::ParamSlider::for_param(&voice.level, setter));
+                            ui.add(widgets::ParamSlider::for_param(&voice.pan, setter));
+                            ui.add(widgets::ParamSlider::for_param(
+                                &voice.formant_shift,
+                                setter,
+                            ));
+                            ui.add(widgets::ParamSlider::for_param(&voice.detune, setter));
+                        });
+                    }
+                }
+                ModeParam::FormantShifter => {
+                    control(ui, "Formant", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(
+                            &params.formant_shift,
+                            setter,
+                        ));
+                    });
+                    control(ui, "Pitch", &|ui| {
+                        ui.add(widgets::ParamSlider::for_param(
+                            &params.formant_pitch_shift,
+                            setter,
+                        ));
+                    });
+                }
+            }
+
+            // ── Global controls + latency badge ───────────────────
+            ui.separator();
+            control(ui, "Mix", &|ui| {
+                ui.add(widgets::ParamSlider::for_param(&params.mix, setter));
+            });
+            control(ui, "Output", &|ui| {
+                ui.add(widgets::ParamSlider::for_param(
+                    &params.output_gain_db,
+                    setter,
+                ));
+            });
+            let samples = latency_samples.load(Ordering::Relaxed) as usize;
+            let rate = f32::from_bits(sample_rate_hz.load(Ordering::Relaxed));
+            ui.horizontal(|ui| {
+                ui.label("Latency");
+                ui.monospace(format_latency_ms(latency_ms(samples, rate)));
+            });
+
+            // Keep animating even without host automation.
+            ui.ctx().request_repaint();
+        });
+    }
+}
+
 impl Plugin for VoxPlugin {
     const NAME: &'static str = "RT Vox";
     const VENDOR: &'static str = "Sébastien Lundi";
@@ -598,6 +815,10 @@ impl Plugin for VoxPlugin {
     const MIDI_INPUT: MidiConfig = MidiConfig::Basic;
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
+    #[cfg(feature = "gui")]
+    type Editor = EguiEditor<VoxEditor>;
+    #[cfg(not(feature = "gui"))]
+    type Editor = ();
     type SysExMessage = ();
     type BackgroundTask = VoxTask;
 
@@ -606,179 +827,24 @@ impl Plugin for VoxPlugin {
     }
 
     #[cfg(feature = "gui")]
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        let params = self.params.clone();
-        let detected_hz = self.detected_hz.clone();
-        let detected_confidence = self.detected_confidence.clone();
-        let latency_samples = self.latency_samples.clone();
-        let sample_rate_hz = self.sample_rate_hz.clone();
-        let midi_code = self.midi_code.clone();
-        let spectrum_mag = self.spectrum_mag.clone();
-        let spectrum_env = self.spectrum_env.clone();
-
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        let app = VoxEditor {
+            params: self.params.clone(),
+            detected_hz: self.detected_hz.clone(),
+            detected_confidence: self.detected_confidence.clone(),
+            latency_samples: self.latency_samples.clone(),
+            sample_rate_hz: self.sample_rate_hz.clone(),
+            midi_code: self.midi_code.clone(),
+            spectrum_mag: self.spectrum_mag.clone(),
+            spectrum_env: self.spectrum_env.clone(),
+            gui_context: None,
+            state: VoxEditorState::new(),
+        };
         create_egui_editor(
-            self.params.editor_state.clone(),
-            VoxEditorState::new(),
-            |_ctx, _state| {},
-            move |ctx, setter, state| {
-                // Consume the latest MIDI pulse and decay the LED this frame.
-                if midi_code.swap(MIDI_NONE, Ordering::Relaxed) != MIDI_NONE {
-                    state.midi.trigger(true);
-                }
-                state.midi.decay(0.08);
-
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    // ── Header: name + MIDI LED + bypass ──────────────────
-                    ui.horizontal(|ui| {
-                        ui.heading("RT Vox");
-                        draw_midi_led(ui, &state.midi);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(widgets::ParamSlider::for_param(&params.bypass, setter));
-                        });
-                    });
-                    ui.separator();
-
-                    // ── Mode selector ─────────────────────────────────────
-                    ui.horizontal(|ui| {
-                        ui.label("Mode");
-                        ui.add(widgets::ParamSlider::for_param(&params.mode, setter));
-                    });
-
-                    // ── Pitch-tracking indicator ──────────────────────────
-                    let hz = f32::from_bits(detected_hz.load(Ordering::Relaxed));
-                    let confidence = f32::from_bits(detected_confidence.load(Ordering::Relaxed));
-                    ui.horizontal(|ui| {
-                        ui.monospace(egui::RichText::new(hz_to_note_name(hz)).size(24.0).strong());
-                        ui.monospace(format_hz(hz));
-                    });
-                    draw_bar(
-                        ui,
-                        "Conf",
-                        confidence_fraction(confidence),
-                        &format!("{:.0}%", confidence_fraction(confidence) * 100.0),
-                    );
-
-                    // ── Formant display (magnitude + envelope) ────────────
-                    let magnitude: Vec<f32> = spectrum_mag
-                        .iter()
-                        .map(|slot| f32::from_bits(slot.load(Ordering::Relaxed)))
-                        .collect();
-                    let envelope: Vec<f32> = spectrum_env
-                        .iter()
-                        .map(|slot| f32::from_bits(slot.load(Ordering::Relaxed)))
-                        .collect();
-                    draw_spectrum(
-                        ui,
-                        &spectral_heights(&magnitude, -60.0),
-                        &spectral_heights(&envelope, -60.0),
-                    );
-
-                    // ── Mode-specific controls ────────────────────────────
-                    ui.separator();
-                    let control = |ui: &mut egui::Ui, label: &str, add: &dyn Fn(&mut egui::Ui)| {
-                        ui.horizontal(|ui| {
-                            ui.label(label);
-                            add(ui);
-                        });
-                    };
-                    match params.mode.value() {
-                        ModeParam::Vocoder => {
-                            control(ui, "Bands", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(&params.bands, setter));
-                            });
-                            control(ui, "Attack", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(&params.attack_ms, setter));
-                            });
-                            control(ui, "Release", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(&params.release_ms, setter));
-                            });
-                            control(ui, "Formant", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(
-                                    &params.vocoder_formant_shift,
-                                    setter,
-                                ));
-                            });
-                            control(ui, "Sibilance", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(&params.sibilance, setter));
-                                ui.add(widgets::ParamSlider::for_param(
-                                    &params.sibilance_amount,
-                                    setter,
-                                ));
-                            });
-                        }
-                        ModeParam::Harmoniser => {
-                            control(ui, "Snap", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(&params.snap_mode, setter));
-                            });
-                            control(ui, "Key", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(&params.key, setter));
-                                ui.add(widgets::ParamSlider::for_param(&params.scale_kind, setter));
-                            });
-                            // Voice grid: one row per harmony voice.
-                            for (index, voice) in params.voices.iter().enumerate() {
-                                ui.separator();
-                                ui.monospace(format!(
-                                    "Voice {}: {} · {} · {} · {}",
-                                    index + 1,
-                                    format_interval(voice.interval.value()),
-                                    format_level(voice.level.value()),
-                                    format_pan(voice.pan.value()),
-                                    format_detune(voice.detune.value()),
-                                ));
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.add(widgets::ParamSlider::for_param(&voice.enabled, setter));
-                                    ui.add(widgets::ParamSlider::for_param(
-                                        &voice.interval,
-                                        setter,
-                                    ));
-                                    ui.add(widgets::ParamSlider::for_param(&voice.level, setter));
-                                    ui.add(widgets::ParamSlider::for_param(&voice.pan, setter));
-                                    ui.add(widgets::ParamSlider::for_param(
-                                        &voice.formant_shift,
-                                        setter,
-                                    ));
-                                    ui.add(widgets::ParamSlider::for_param(&voice.detune, setter));
-                                });
-                            }
-                        }
-                        ModeParam::FormantShifter => {
-                            control(ui, "Formant", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(
-                                    &params.formant_shift,
-                                    setter,
-                                ));
-                            });
-                            control(ui, "Pitch", &|ui| {
-                                ui.add(widgets::ParamSlider::for_param(
-                                    &params.formant_pitch_shift,
-                                    setter,
-                                ));
-                            });
-                        }
-                    }
-
-                    // ── Global controls + latency badge ───────────────────
-                    ui.separator();
-                    control(ui, "Mix", &|ui| {
-                        ui.add(widgets::ParamSlider::for_param(&params.mix, setter));
-                    });
-                    control(ui, "Output", &|ui| {
-                        ui.add(widgets::ParamSlider::for_param(
-                            &params.output_gain_db,
-                            setter,
-                        ));
-                    });
-                    let samples = latency_samples.load(Ordering::Relaxed) as usize;
-                    let rate = f32::from_bits(sample_rate_hz.load(Ordering::Relaxed));
-                    ui.horizontal(|ui| {
-                        ui.label("Latency");
-                        ui.monospace(format_latency_ms(latency_ms(samples, rate)));
-                    });
-
-                    // Keep animating even without host automation.
-                    ctx.request_repaint();
-                });
-            },
+            self.editor_state.clone(),
+            RepaintNotifier::new(),
+            EguiNiceSettings::default(),
+            app,
         )
     }
 
@@ -797,11 +863,11 @@ impl Plugin for VoxPlugin {
         })
     }
 
-    fn initialize(
+    fn activate(
         &mut self,
         audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        context: &mut impl InitContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         let sample_rate = buffer_config.sample_rate;
         let max_block = (buffer_config.max_buffer_size as usize).max(1);
@@ -843,14 +909,24 @@ impl Plugin for VoxPlugin {
         while let Some(event) = context.next_event() {
             if let Some(processor) = self.processor.as_mut() {
                 match event {
-                    NoteEvent::NoteOn { note, .. } => {
+                    NoteEvent::NoteOn {
+                        key: Key::Number(note),
+                        ..
+                    } => {
                         processor.note_on(note);
                         self.midi_code.store(MIDI_NOTE, Ordering::Relaxed);
                     }
-                    NoteEvent::NoteOff { note, .. } => {
+                    NoteEvent::NoteOff {
+                        key: Key::Number(note),
+                        ..
+                    } => {
                         processor.note_off(note);
                         self.midi_code.store(MIDI_NOTE, Ordering::Relaxed);
                     }
+                    // A wildcard key (CLAP key −1) releases every note.
+                    NoteEvent::NoteOff {
+                        key: Key::Wildcard, ..
+                    } => processor.all_notes_off(),
                     NoteEvent::Choke { .. } => processor.all_notes_off(),
                     _ => {}
                 }
@@ -897,7 +973,7 @@ impl Plugin for VoxPlugin {
             // Refresh the formant display only while the editor is open — the
             // probe's FFT + LPC cost is otherwise never paid.
             #[cfg(feature = "gui")]
-            if self.params.editor_state.is_open()
+            if self.editor_state.is_open()
                 && processor.probe_spectrum(&mut self.probe_mag, &mut self.probe_env)
             {
                 for (slot, &value) in self.spectrum_mag.iter().zip(&self.probe_mag) {
@@ -934,5 +1010,5 @@ impl Vst3Plugin for VoxPlugin {
         &[Vst3SubCategory::Fx, Vst3SubCategory::PitchShift];
 }
 
-nih_export_clap!(VoxPlugin);
-nih_export_vst3!(VoxPlugin);
+nice_export_clap!(VoxPlugin);
+nice_export_vst3!(VoxPlugin);
