@@ -1,0 +1,9 @@
+# `cargo audit` configuration.
+[advisories]
+ignore = [
+  # paste 1.0.15 is unmaintained (informational, no vulnerability). It is a
+  # build-time proc-macro pulled in by `pulp` 0.22 (the latest release), the
+  # SIMD dispatcher of rt-drive-core and rt-neural-core; no paste code ships
+  # in the plugins. Drop this once pulp moves off paste.
+  "RUSTSEC-2024-0436",
+]
