@@ -6,25 +6,29 @@
 //! (44 100 Hz or 48 000 Hz) but must match the host's current session sample
 //! rate before convolution.  This module provides:
 //!
-//! - [`load_ir`] — open a WAV file and, if necessary, resample it to the
+//! - [`load_ir`] — decode a WAV stream and, if necessary, resample it to the
 //!   target rate in one call.
 //! - [`resample`] — resample a raw `f32` slice between any two integer rates.
 //! - [`IrData`] — the result type carrying deinterleaved per-channel samples.
 //! - [`LoadError`] — unified error type covering I/O, WAV decoding, and
 //!   resampling failures.
 //!
+//! The loader takes any [`Read`] source — never a path — so file I/O stays in
+//! the caller (the plugin crate) and the decoder is testable from memory.
+//!
 //! # Example
 //!
 //! ```rust,no_run
 //! # use rt_fft_convolver::{load_ir, LoadError};
-//! let ir = load_ir("cabinet.wav", 48_000)?;
+//! let file = std::fs::File::open("cabinet.wav")?;
+//! let ir = load_ir(file, 48_000)?;
 //! assert_eq!(ir.sample_rate, 48_000);
 //! assert_eq!(ir.num_channels, 1); // mono IR
 //! let samples: &[f32] = &ir.channels[0];
 //! # Ok::<(), LoadError>(())
 //! ```
 
-use std::path::Path;
+use std::io::{BufReader, Read};
 
 // rubato re-exports `audioadapter_buffers` so we can reach it through
 // the rubato namespace without adding an extra Cargo dependency.
@@ -54,7 +58,12 @@ pub struct IrData {
 
 // ─── Public functions ─────────────────────────────────────────────────────────
 
-/// Load a WAV file and resample it to `target_sample_rate` if necessary.
+/// Decode a WAV stream and resample it to `target_sample_rate` if necessary.
+///
+/// `reader` is any byte source: a [`std::fs::File`], an in-memory `&[u8]`
+/// (e.g. an IR embedded with `include_bytes!`), or a [`std::io::Cursor`].
+/// It is wrapped in a [`BufReader`] internally, because `hound` pulls one
+/// sample at a time and an unbuffered `File` would cost a syscall per sample.
 ///
 /// All common WAV variants are supported:
 /// - 16-bit integer PCM (most common for guitar cab IRs)
@@ -66,10 +75,10 @@ pub struct IrData {
 ///
 /// # Errors
 ///
-/// Returns [`LoadError`] if the file cannot be opened, decoded, or resampled.
-pub fn load_ir(path: impl AsRef<Path>, target_sample_rate: u32) -> Result<IrData, LoadError> {
-    let reader = hound::WavReader::open(path).map_err(LoadError::Hound)?;
-    load_ir_from_reader(reader, target_sample_rate)
+/// Returns [`LoadError`] if the stream cannot be read, decoded, or resampled.
+pub fn load_ir<R: Read>(reader: R, target_sample_rate: u32) -> Result<IrData, LoadError> {
+    let wav = hound::WavReader::new(BufReader::new(reader)).map_err(LoadError::Hound)?;
+    load_ir_from_wav(wav, target_sample_rate)
 }
 
 /// Resample `samples` from `from_rate` Hz to `to_rate` Hz.
@@ -163,9 +172,8 @@ fn resample_into(
     Ok(())
 }
 
-/// Core implementation shared between [`load_ir`] (file path) and the
-/// in-memory path used in unit tests.
-pub(crate) fn load_ir_from_reader<R: std::io::Read>(
+/// Decode, deinterleave, and resample an already-opened WAV reader.
+fn load_ir_from_wav<R: Read>(
     mut reader: hound::WavReader<R>,
     target_sample_rate: u32,
 ) -> Result<IrData, LoadError> {
@@ -228,7 +236,7 @@ pub(crate) fn load_ir_from_reader<R: std::io::Read>(
 /// | 24-bit int PCM   | `i32`      | ÷ 2^23                 |
 /// | 32-bit int PCM   | `i32`      | ÷ 2^31                 |
 /// | 32-bit float PCM | `f32`      | as-is                  |
-fn decode_samples<R: std::io::Read>(
+fn decode_samples<R: Read>(
     reader: &mut hound::WavReader<R>,
     spec: &hound::WavSpec,
 ) -> Result<Vec<f32>, LoadError> {
@@ -424,15 +432,14 @@ mod tests {
         }
     }
 
-    // ── load_ir_from_reader — format decoding ─────────────────────────────────
+    // ── load_ir — format decoding ─────────────────────────────────────────────
 
     /// Mono 16-bit WAV loaded at the same sample rate: values round-trip.
     #[test]
     fn load_ir_mono_i16_same_rate() {
         let samples = vec![0.0_f32, 0.5, -0.5, 1.0, -1.0];
         let wav = make_wav_mono_i16(48_000, &samples);
-        let reader = hound::WavReader::new(wav).unwrap();
-        let ir = load_ir_from_reader(reader, 48_000).unwrap();
+        let ir = load_ir(wav, 48_000).unwrap();
 
         assert_eq!(ir.sample_rate, 48_000);
         assert_eq!(ir.num_channels, 1);
@@ -454,8 +461,7 @@ mod tests {
         let left = vec![1.0_f32, 0.5, 0.0];
         let right = vec![0.0_f32, -0.5, -1.0];
         let wav = make_wav_stereo_i16(44_100, &left, &right);
-        let reader = hound::WavReader::new(wav).unwrap();
-        let ir = load_ir_from_reader(reader, 44_100).unwrap();
+        let ir = load_ir(wav, 44_100).unwrap();
 
         assert_eq!(ir.num_channels, 2);
         assert_eq!(ir.channels.len(), 2);
@@ -484,13 +490,29 @@ mod tests {
     fn load_ir_float32_exact() {
         let samples = vec![0.123_456_78_f32, -0.987_654_3, 0.5];
         let wav = make_wav_mono_f32(48_000, &samples);
-        let reader = hound::WavReader::new(wav).unwrap();
-        let ir = load_ir_from_reader(reader, 48_000).unwrap();
+        let ir = load_ir(wav, 48_000).unwrap();
 
         assert_eq!(ir.channels[0], samples, "float32 round-trip must be exact");
     }
 
-    // ── load_ir_from_reader — resampling ──────────────────────────────────────
+    /// A plain `&[u8]` (e.g. from `include_bytes!`) is a valid source — no
+    /// file system or `Cursor` needed.
+    #[test]
+    fn load_ir_from_byte_slice() {
+        let samples = vec![1.0_f32, 0.0, -0.25];
+        let bytes = make_wav_mono_f32(48_000, &samples).into_inner();
+        let ir = load_ir(bytes.as_slice(), 48_000).unwrap();
+        assert_eq!(ir.channels[0], samples);
+    }
+
+    /// Bytes that are not a WAV stream surface as a `Hound` decode error.
+    #[test]
+    fn load_ir_rejects_non_wav_bytes() {
+        let err = load_ir(&b"definitely not a RIFF header"[..], 48_000).unwrap_err();
+        assert!(matches!(err, LoadError::Hound(_)), "got {err:?}");
+    }
+
+    // ── load_ir — resampling ──────────────────────────────────────────────────
 
     /// WAV recorded at 44 100 Hz loaded at 48 000 Hz: output length matches ratio.
     #[test]
@@ -501,8 +523,7 @@ mod tests {
 
         let input: Vec<f32> = (0..n).map(|i| i as f32 / n as f32).collect();
         let wav = make_wav_mono_i16(wav_sr, &input);
-        let reader = hound::WavReader::new(wav).unwrap();
-        let ir = load_ir_from_reader(reader, target_sr).unwrap();
+        let ir = load_ir(wav, target_sr).unwrap();
 
         let expected_len = (n as f64 * target_sr as f64 / wav_sr as f64).round() as usize;
         assert_eq!(ir.sample_rate, target_sr);
@@ -524,8 +545,7 @@ mod tests {
         let left = vec![0.5_f32; n];
         let right = vec![-0.5_f32; n];
         let wav = make_wav_stereo_i16(wav_sr, &left, &right);
-        let reader = hound::WavReader::new(wav).unwrap();
-        let ir = load_ir_from_reader(reader, target_sr).unwrap();
+        let ir = load_ir(wav, target_sr).unwrap();
 
         // rubato's process_all_into_buffer uses ceil() for the expected output length.
         let expected_len = (n as f64 * target_sr as f64 / wav_sr as f64).ceil() as usize;
@@ -539,8 +559,7 @@ mod tests {
     fn load_ir_no_resample_when_rates_match() {
         let samples = vec![1.0_f32, -1.0, 0.5, -0.5];
         let wav = make_wav_mono_f32(48_000, &samples);
-        let reader = hound::WavReader::new(wav).unwrap();
-        let ir = load_ir_from_reader(reader, 48_000).unwrap();
+        let ir = load_ir(wav, 48_000).unwrap();
         assert_eq!(ir.channels[0], samples);
     }
 
@@ -579,7 +598,7 @@ mod tests {
     }
 
     /// A single resampler reset between signals must yield the same output as a
-    /// fresh resampler per signal — the invariant `load_ir_from_reader` relies
+    /// fresh resampler per signal — the invariant `load_ir_from_wav` relies
     /// on when reusing one resampler across channels.
     #[test]
     fn reused_resampler_matches_fresh_per_signal() {
@@ -620,8 +639,7 @@ mod tests {
         let ch2: Vec<f32> = vec![0.75_f32; n];
         let ch3: Vec<f32> = vec![-0.75_f32; n];
         let wav = make_wav_multi_i16(wav_sr, &[&ch0, &ch1, &ch2, &ch3]);
-        let reader = hound::WavReader::new(wav).unwrap();
-        let ir = load_ir_from_reader(reader, target_sr).unwrap();
+        let ir = load_ir(wav, target_sr).unwrap();
 
         let expected_len = (n as f64 * target_sr as f64 / wav_sr as f64).ceil() as usize;
         assert_eq!(ir.num_channels, 4);

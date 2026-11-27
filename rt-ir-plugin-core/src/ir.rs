@@ -5,8 +5,10 @@
 //!
 //! The expensive, non-real-time step of getting an IR ready has two parts:
 //!
-//! 1. **Load + resample** — decode a WAV file and convert it to the host's
-//!    session sample rate.  This is what `PreparedIr` captures.
+//! 1. **Load + resample** — decode a WAV stream and convert it to the host's
+//!    session sample rate.  This is what `PreparedIr` captures.  The source
+//!    is any [`Read`] — opening the file is the plugin crate's job, so this
+//!    crate never touches the file system.
 //! 2. **Partition** — split the resampled samples into FFT blocks inside a
 //!    convolution engine (`UniformPartitionEngine`, `HybridConvolver`, …).
 //!
@@ -19,7 +21,7 @@
 //! [`StereoConvolver`]: rt_fft_convolver::StereoConvolver
 //! [`TrueStereoConvolver`]: rt_fft_convolver::TrueStereoConvolver
 
-use std::path::Path;
+use std::io::Read;
 
 use rt_fft_convolver::{LoadError, load_ir};
 
@@ -37,17 +39,18 @@ pub struct PreparedIr {
 }
 
 impl PreparedIr {
-    /// Load a WAV file and resample it to `target_sample_rate`.
+    /// Decode a WAV stream (a `File`, `&[u8]`, …) and resample it to
+    /// `target_sample_rate`.
     ///
-    /// **Allocates and does file I/O** — call from the control / worker
+    /// **Allocates and blocks on `reader`** — call from the control / worker
     /// thread, never from `process()`.
     ///
     /// # Errors
     ///
-    /// Returns [`LoadError`] if the file cannot be opened, decoded, or
+    /// Returns [`LoadError`] if the stream cannot be read, decoded, or
     /// resampled.
-    pub fn load(path: impl AsRef<Path>, target_sample_rate: u32) -> Result<Self, LoadError> {
-        let ir = load_ir(path, target_sample_rate)?;
+    pub fn load<R: Read>(reader: R, target_sample_rate: u32) -> Result<Self, LoadError> {
+        let ir = load_ir(reader, target_sample_rate)?;
         Ok(Self {
             channels: ir.channels,
             sample_rate: ir.sample_rate,
@@ -140,29 +143,31 @@ mod tests {
         let _ = PreparedIr::from_channels(Vec::new(), 48_000);
     }
 
-    /// Round-trip through a real WAV file: write a known mono impulse, load it
-    /// back at the same rate, and confirm the samples survive intact.
-    #[test]
-    fn load_reads_and_matches_wav() {
-        // Unique path per test to avoid collisions under parallel test runs.
-        let path = std::env::temp_dir().join("rt_ir_core_prepared_ir_load.wav");
-
+    /// Encode a mono 32-bit float WAV into memory.
+    fn wav_bytes(sample_rate: u32, samples: &[f32]) -> Vec<u8> {
         let spec = hound::WavSpec {
             channels: 1,
-            sample_rate: 48_000,
+            sample_rate,
             bits_per_sample: 32,
             sample_format: hound::SampleFormat::Float,
         };
-        let samples = [1.0f32, -0.5, 0.25, 0.0];
-        {
-            let mut writer = hound::WavWriter::create(&path, spec).expect("create wav");
-            for &s in &samples {
-                writer.write_sample(s).expect("write sample");
-            }
-            writer.finalize().expect("finalize wav");
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut cursor, spec).expect("create wav");
+        for &sample in samples {
+            writer.write_sample(sample).expect("write sample");
         }
+        writer.finalize().expect("finalize wav");
+        cursor.into_inner()
+    }
 
-        let ir = PreparedIr::load(&path, 48_000).expect("load wav");
+    /// Round-trip through in-memory WAV bytes: encode a known mono impulse,
+    /// load it back at the same rate, and confirm the samples survive intact.
+    #[test]
+    fn load_reads_and_matches_wav() {
+        let samples = [1.0f32, -0.5, 0.25, 0.0];
+        let bytes = wav_bytes(48_000, &samples);
+
+        let ir = PreparedIr::load(bytes.as_slice(), 48_000).expect("load wav");
         assert_eq!(ir.num_channels(), 1);
         assert_eq!(ir.sample_rate(), 48_000);
         assert_eq!(ir.len(), samples.len());
@@ -173,7 +178,24 @@ mod tests {
                 "sample {i}: got {got}, want {want}"
             );
         }
+    }
 
-        let _ = std::fs::remove_file(&path);
+    /// Loading at a different rate resamples: a 44.1 kHz IR comes back at
+    /// 48 kHz with the length scaled by the rate ratio.
+    #[test]
+    fn load_resamples_to_target_rate() {
+        let frames = 4410; // 100 ms at 44.1 kHz
+        let bytes = wav_bytes(44_100, &vec![0.5f32; frames]);
+
+        let ir = PreparedIr::load(bytes.as_slice(), 48_000).expect("load wav");
+        assert_eq!(ir.sample_rate(), 48_000);
+        let expected = (frames as f64 * 48_000.0 / 44_100.0).round() as usize;
+        assert_eq!(ir.len(), expected);
+    }
+
+    /// A corrupt stream is reported as an error, never a panic.
+    #[test]
+    fn load_rejects_garbage() {
+        assert!(PreparedIr::load(&b"not a wav"[..], 48_000).is_err());
     }
 }

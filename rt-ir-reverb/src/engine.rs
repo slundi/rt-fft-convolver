@@ -23,6 +23,7 @@
 //! An empty / disabled slot drops the wet path (`out = dry_gain·in`).  Host
 //! bypass copies the input through untouched.
 
+use std::fs::File;
 use std::path::Path;
 
 use rt_fft_convolver::{LoadError, StereoConvolver, TrueStereoConvolver};
@@ -97,7 +98,8 @@ impl ReverbController {
         index: usize,
         path: impl AsRef<Path>,
     ) -> Result<(), LoadError> {
-        let ir = PreparedIr::load(path, self.sample_rate)?;
+        // The plugin crate owns file I/O; the core loader only sees a reader.
+        let ir = PreparedIr::load(File::open(path)?, self.sample_rate)?;
         let _ = self.load_slot(index, ir);
         Ok(())
     }
@@ -492,6 +494,16 @@ mod tests {
         let mut out_r = vec![0.0; BLOCK];
         proc.process(in_l, in_r, &mut out_l, &mut out_r);
         (out_l, out_r)
+    }
+
+    /// A missing file surfaces as `LoadError::Io` and leaves the slot empty.
+    #[test]
+    fn load_slot_from_missing_path_is_io_error() {
+        let (mut controller, _proc) = ReverbController::new(BLOCK, SR, &flat_params());
+        let missing = std::env::temp_dir().join("rt-ir-reverb-definitely-missing.wav");
+        let err = controller.load_slot_from_path(0, &missing).unwrap_err();
+        assert!(matches!(err, LoadError::Io(_)), "got {err:?}");
+        assert!(!controller.is_loaded(0));
     }
 
     #[test]

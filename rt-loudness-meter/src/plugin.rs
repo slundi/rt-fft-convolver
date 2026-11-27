@@ -31,8 +31,8 @@
 //! polls — it never opens files or spawns threads.  (The log-file *path* picker
 //! arrives with the Phase 3 editor; until a path is set, `Log` is inert.)
 
+use std::fs::File;
 use std::num::NonZeroU32;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -482,12 +482,13 @@ impl Plugin for LoudnessMeterPlugin {
                 let Some(path) = path.filter(|value| !value.is_empty()) else {
                     return;
                 };
-                if let Ok(worker) = MeterLogger::start(
-                    Path::new(&path),
-                    LogFormat::Csv,
-                    broadcast.clone(),
-                    LOG_PERIOD,
-                ) {
+                // The plugin crate owns file I/O; the logger only sees a sink.
+                let Ok(file) = File::create(&path) else {
+                    return;
+                };
+                if let Ok(worker) =
+                    MeterLogger::start(file, LogFormat::Csv, broadcast.clone(), LOG_PERIOD)
+                {
                     // Replacing the slot drops (and joins) any previous worker.
                     *logger.lock() = Some(worker);
                 }

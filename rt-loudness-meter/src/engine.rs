@@ -7,12 +7,11 @@
 //! is no off-thread controller — the processor is built once in `initialize`.
 //!
 //! [`MeterLogger`] is the off-RT side: a worker thread that polls the same
-//! broadcast at a fixed cadence and appends CSV / JSON rows to a file.  It
-//! never touches the audio thread — it only reads the wait-free broadcast.
+//! broadcast at a fixed cadence and appends CSV / JSON rows to any [`Write`]
+//! sink.  It never touches the audio thread — it only reads the wait-free
+//! broadcast — and never opens files itself: the plugin task hands it one.
 
-use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -201,7 +200,7 @@ pub fn format_row(format: LogFormat, elapsed_s: f64, values: &MeterValues) -> St
     }
 }
 
-/// Off-RT worker that appends meter readings to a file at a fixed cadence.
+/// Off-RT worker that appends meter readings to a sink at a fixed cadence.
 ///
 /// Owns a thread that polls the lock-free [`MeterBroadcast`] — it never blocks
 /// or allocates on the audio thread.  Dropping (or [`MeterLogger::stop`]) joins
@@ -212,18 +211,24 @@ pub struct MeterLogger {
 }
 
 impl MeterLogger {
-    /// Start logging `broadcast` to `path` in `format`, sampling every `period`.
+    /// Start logging `broadcast` to `sink` in `format`, sampling every `period`.
     ///
-    /// **Off-RT** — opens the file and spawns a thread; never call from the
-    /// audio thread (route through the host's background executor).
-    pub fn start(
-        path: &Path,
+    /// `sink` is typically a freshly created `File`; it is buffered internally
+    /// and flushed after every row so a crash loses at most one reading.
+    ///
+    /// **Off-RT** — writes the CSV header and spawns a thread; never call from
+    /// the audio thread (route through the host's background executor).
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error if the CSV header cannot be written.
+    pub fn start<W: Write + Send + 'static>(
+        sink: W,
         format: LogFormat,
         broadcast: Arc<MeterBroadcast>,
         period: Duration,
     ) -> io::Result<Self> {
-        let file = File::create(path)?;
-        let mut writer = BufWriter::new(file);
+        let mut writer = BufWriter::new(sink);
         if format == LogFormat::Csv {
             writer.write_all(csv_header().as_bytes())?;
             writer.flush()?;
@@ -390,20 +395,65 @@ mod tests {
         assert!(row.trim_end().ends_with('}'));
     }
 
+    /// In-memory sink the test keeps a handle to after the logger thread
+    /// takes ownership of its clone.
+    #[derive(Clone, Default)]
+    struct SharedSink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for SharedSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SharedSink {
+        fn contents(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    /// Sink whose every write fails, to exercise the header error path.
+    struct FailingSink;
+
+    impl Write for FailingSink {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk full"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("disk full"))
+        }
+    }
+
+    /// A sink that rejects the CSV header fails `start` instead of spawning a
+    /// worker that would silently log nothing.
     #[test]
-    fn logger_writes_rows_to_file() {
-        use std::io::Read;
+    fn logger_start_reports_header_write_error() {
+        let broadcast = Arc::new(MeterBroadcast::new());
+        let result = MeterLogger::start(
+            FailingSink,
+            LogFormat::Csv,
+            broadcast,
+            Duration::from_millis(5),
+        );
+        assert!(result.is_err());
+    }
 
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("rt-loudness-log-{}.csv", std::process::id()));
-
+    #[test]
+    fn logger_writes_rows_to_sink() {
         let broadcast = Arc::new(MeterBroadcast::new());
         let mut values = MeterValues::SILENCE;
         values.momentary_lufs = -20.0;
         broadcast.store(&values);
 
+        let sink = SharedSink::default();
         let logger = MeterLogger::start(
-            &path,
+            sink.clone(),
             LogFormat::Csv,
             broadcast.clone(),
             Duration::from_millis(5),
@@ -412,13 +462,7 @@ mod tests {
         thread::sleep(Duration::from_millis(40));
         logger.stop();
 
-        let mut contents = String::new();
-        File::open(&path)
-            .unwrap()
-            .read_to_string(&mut contents)
-            .unwrap();
-        let _ = std::fs::remove_file(&path);
-
+        let contents = sink.contents();
         assert!(contents.starts_with("elapsed_s,"), "missing CSV header");
         let data_rows = contents.lines().skip(1).count();
         assert!(data_rows >= 1, "expected at least one data row");

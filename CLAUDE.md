@@ -70,6 +70,10 @@ procedures. The always-true rules:
   fully-unit-tested DSP; `rt-<name>` is the `nih-plug` wrapper. No plugin
   framework leaks into a `*-core` crate. Both go in the root `Cargo.toml`
   `members` **and** `default-members`.
+- **No paths in core crates.** `*-core` crates (and `rt-fft-convolver`) take
+  `&[u8]`, `impl Read` / `impl Write`, or decoded buffers — never a `Path`.
+  Opening files is the plugin crate's job, so core loaders are testable from
+  memory and reusable with embedded assets.
 - **Feature gating.** Plugin crates use `default = []`, `nih = ["dep:nih_plug"]`,
   `gui = ["nih", "dep:nih_plug_egui"]` so `cargo test`/`clippy` stay fast and
   offline; the nih-plug `Plugin` impl lives in a `#[cfg(feature="nih")] plugin`

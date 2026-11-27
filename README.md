@@ -39,7 +39,8 @@ const BLOCK: usize = 64;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ── Load and resample the IR to the host sample rate ──────────────────
-    let ir = load_ir("cab_ir.wav", 48_000)?;
+    // `load_ir` takes any `Read` (a `File`, `&[u8]` from `include_bytes!`, …).
+    let ir = load_ir(std::fs::File::open("cab_ir.wav")?, 48_000)?;
     let samples = &ir.channels[0]; // mono
 
     // ── FFT-partitioned convolution across the whole IR ───────────────────

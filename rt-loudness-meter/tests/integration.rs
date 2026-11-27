@@ -115,7 +115,7 @@ fn logs_measurements_to_file() {
 
     let path = std::env::temp_dir().join(format!("rt-loudness-int-{}.csv", std::process::id()));
     let logger = MeterLogger::start(
-        &path,
+        File::create(&path).expect("create log file"),
         LogFormat::Csv,
         broadcast.clone(),
         Duration::from_millis(5),

@@ -58,8 +58,9 @@ Internal crate reused by both plugins.  Not published to crates.io.
   - `rt-ir-reverb` — reverb plugin (placeholder until Phase 2).
 - [x] **`IrSlotBank<T, const N: usize = 8>`**:
   - Owns `N` `Option<T>` slots (`T` = a built convolver or `PreparedIr`).
-  - `PreparedIr::load(path, rate)` resamples off-RT; the plugin's `nih-plug`
-    background task calls it and `IrSlotBank::load(index, …)`.
+  - `PreparedIr::load(reader, rate)` decodes any `Read` and resamples off-RT;
+    the plugin's `nih-plug` background task opens the file, calls it, and
+    `IrSlotBank::load(index, …)`.
   - `request_activation(index)` records intent; `take_pending()` performs the
     RT-safe swap on the next block.  Empty slots stay activatable (dry).
 - [x] **Lock-free RT handoff**:

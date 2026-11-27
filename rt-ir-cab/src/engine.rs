@@ -31,6 +31,7 @@
 //! passes `in · input_gain · output_gain` — **dry, never silent**.  Under host
 //! bypass the input is copied through untouched.
 
+use std::fs::File;
 use std::path::Path;
 
 use rt_fft_convolver::{HybridConvolver, LoadError, Mixer};
@@ -121,7 +122,8 @@ impl CabController {
         index: usize,
         path: impl AsRef<Path>,
     ) -> Result<(), LoadError> {
-        let ir = PreparedIr::load(path, self.sample_rate)?;
+        // The plugin crate owns file I/O; the core loader only sees a reader.
+        let ir = PreparedIr::load(File::open(path)?, self.sample_rate)?;
         let _ = self.load_slot(index, ir); // range already implied by the caller
         Ok(())
     }
@@ -512,6 +514,16 @@ mod tests {
             proc.process(&ins, &mut outs);
         }
         out_l
+    }
+
+    /// A missing file surfaces as `LoadError::Io` and leaves the slot empty.
+    #[test]
+    fn load_slot_from_missing_path_is_io_error() {
+        let (mut controller, _proc) = CabController::new(BLOCK, SR, 2, &flat_params());
+        let missing = std::env::temp_dir().join("rt-ir-cab-definitely-missing.wav");
+        let err = controller.load_slot_from_path(0, &missing).unwrap_err();
+        assert!(matches!(err, LoadError::Io(_)), "got {err:?}");
+        assert!(!controller.is_loaded(0));
     }
 
     #[test]
