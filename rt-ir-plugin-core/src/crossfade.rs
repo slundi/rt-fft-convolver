@@ -29,13 +29,28 @@
 //! `front` fades `1 → 0` while `back` fades `0 → 1`; their squared gains sum to
 //! one, so a switch between two uncorrelated IRs holds perceived loudness flat.
 //!
+//! # Switching again mid-fade
+//!
+//! Only two engines are rendered at once, so a switch that arrives while a
+//! fade is running cannot start its own fade without dropping one of the two
+//! audible engines — an instant jump in level (rapid Program Changes would
+//! click).  Instead [`FadeSlots`] **queues** it: the running fade completes
+//! from the gains it is at, then the queued engine fades in from the
+//! now-audible one.  A newer request replaces a queued one (which was never
+//! heard), so a burst of switches costs at most one extra fade of latency and
+//! lands on the last request.
+//!
+//! [`FadeSlots`] holds this engine bookkeeping independently of how engines
+//! render, so the mono [`SlotCrossfader`] here and the reverb's stereo
+//! crossfader share it.
+//!
 //! # Real-time safety
 //!
 //! [`SlotCrossfader::start_fade`] takes a *prebuilt* convolver by value and
-//! returns the displaced one for the caller to drop off-thread — it never
-//! allocates.  [`SlotCrossfader::process`] renders into pre-allocated scratch
-//! buffers.  Both are safe to call from the audio thread; only *building* the
-//! incoming convolver (done by the worker) allocates.
+//! returns a displaced one (if any) for the caller to drop off-thread — it
+//! never allocates or frees.  [`SlotCrossfader::process`] renders into
+//! pre-allocated scratch buffers.  Both are safe to call from the audio thread;
+//! only *building* the incoming convolver (done by the worker) allocates.
 
 use std::f32::consts::FRAC_PI_2;
 
@@ -115,21 +130,208 @@ struct Fade {
     remaining: usize,
 }
 
+impl Fade {
+    /// A fade starting at `θ = 0` that reaches `π/2` after `duration` samples.
+    fn new(duration: usize) -> Self {
+        let step = FRAC_PI_2 / duration as f32;
+        Self {
+            c: 1.0,
+            s: 0.0,
+            cos_d: step.cos(),
+            sin_d: step.sin(),
+            remaining: duration,
+        }
+    }
+
+    /// Rotate `(c, s)` by one step: `(cos θ, sin θ) → (cos θ+step, sin θ+step)`.
+    #[inline]
+    fn rotate(&mut self) {
+        let next_c = self.c * self.cos_d - self.s * self.sin_d;
+        let next_s = self.s * self.cos_d + self.c * self.sin_d;
+        self.c = next_c;
+        self.s = next_s;
+    }
+}
+
+/// Engine bookkeeping of a two-engine equal-power crossfader, independent of
+/// how the engines render (mono, stereo, …).
+///
+/// - `front` is audible (the outgoing side during a fade).
+/// - `back` is the incoming side of a fade, or — once idle — the retired
+///   engine, kept so the next [`start_fade`](Self::start_fade) hands it back.
+/// - `pending` is a switch requested mid-fade, started when the fade ends.
+/// - `spare` parks the engine retired when a pending fade starts (inside
+///   [`blend`](Self::blend), which cannot return it); the next mid-fade
+///   `start_fade` hands it back.
+///
+/// Nothing is ever dropped here: every displaced engine leaves through a
+/// `start_fade` return value, and at most two idle engines are held.
+pub struct FadeSlots<T> {
+    front: T,
+    back: Option<T>,
+    /// Queued engine and its fade duration in samples.
+    pending: Option<(T, usize)>,
+    spare: Option<T>,
+    fade: Option<Fade>,
+}
+
+impl<T> FadeSlots<T> {
+    /// Slots with `front` audible and nothing else held.
+    pub fn new(front: T) -> Self {
+        Self {
+            front,
+            back: None,
+            pending: None,
+            spare: None,
+            fade: None,
+        }
+    }
+
+    /// Whether a fade is in progress.
+    #[inline]
+    pub fn is_fading(&self) -> bool {
+        self.fade.is_some()
+    }
+
+    /// Samples remaining in the active fade, or `None` if not fading.
+    #[inline]
+    pub fn fade_remaining(&self) -> Option<usize> {
+        self.fade.as_ref().map(|fade| fade.remaining)
+    }
+
+    /// Whether a switch is queued behind the running fade.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// The audible engine (outgoing side during a fade).
+    #[inline]
+    pub fn front_mut(&mut self) -> &mut T {
+        &mut self.front
+    }
+
+    /// `(outgoing, incoming)` engines while a fade runs, `None` when idle.
+    #[inline]
+    pub fn fading_pair_mut(&mut self) -> Option<(&mut T, &mut T)> {
+        self.fade.as_ref()?;
+        Some((&mut self.front, self.back.as_mut()?))
+    }
+
+    /// Switch to `new` over `duration_samples` (`0` = instant swap, which may
+    /// click), returning an engine the caller must dispose of off-thread.
+    ///
+    /// When idle, the fade starts now and the previously retired engine is
+    /// returned.  During a fade, `new` is queued behind it (see the module
+    /// docs) and the engine returned is a replaced queued request or the
+    /// parked spare.
+    ///
+    /// **Real-time safe** — moves engines, never allocates or frees.
+    pub fn start_fade(&mut self, new: T, duration_samples: usize) -> Option<T> {
+        if self.fade.is_some() {
+            return match self.pending.replace((new, duration_samples)) {
+                // Never audible: hand it straight back.
+                Some((replaced, _)) => Some(replaced),
+                None => self.spare.take(),
+            };
+        }
+        self.begin(new, duration_samples)
+    }
+
+    /// Walk the fade gains over the next `len` samples, calling
+    /// `per_sample(index, front_gain, back_gain)` for each sample still in
+    /// the fade.  Returns how many samples were blended; the rest of the
+    /// block (`blended..len`) belongs entirely to the incoming engine.
+    ///
+    /// When the fade completes, the incoming engine becomes `front` and a
+    /// pending switch, if any, starts fading in from it.  Call only while
+    /// [`is_fading`](Self::is_fading) (returns `0` otherwise).
+    ///
+    /// **Real-time safe.**
+    pub fn blend(&mut self, len: usize, mut per_sample: impl FnMut(usize, f32, f32)) -> usize {
+        let Some(fade) = self.fade.as_mut() else {
+            return 0;
+        };
+        let blended = fade.remaining.min(len);
+        for index in 0..blended {
+            per_sample(index, fade.c, fade.s);
+            fade.rotate();
+        }
+        fade.remaining -= blended;
+        if fade.remaining == 0 {
+            self.finish_fade();
+            self.start_pending();
+        }
+        blended
+    }
+
+    /// Settle on the newest requested engine (finishing the fade and
+    /// applying any pending switch instantly), then clear the state of the
+    /// engines that render via `reset_engine`.
+    ///
+    /// **Real-time safe** — no allocation.
+    pub fn reset(&mut self, mut reset_engine: impl FnMut(&mut T)) {
+        if self.fade.is_some() {
+            self.finish_fade();
+        }
+        if let Some((next, _)) = self.pending.take() {
+            debug_assert!(self.spare.is_none(), "pending and spare both held");
+            let old_front = std::mem::replace(&mut self.front, next);
+            self.spare = self.back.replace(old_front);
+        }
+        reset_engine(&mut self.front);
+        if let Some(back) = self.back.as_mut() {
+            reset_engine(back);
+        }
+    }
+
+    /// Start fading to `new` now (assumes no fade is running).
+    fn begin(&mut self, new: T, duration_samples: usize) -> Option<T> {
+        if duration_samples == 0 {
+            // Instant switch: `new` becomes front; the old front is retired to
+            // `back` and whatever `back` held is handed back to the caller.
+            let old_front = std::mem::replace(&mut self.front, new);
+            return self.back.replace(old_front);
+        }
+        self.fade = Some(Fade::new(duration_samples));
+        // Install the incoming engine; return the previous back occupant.
+        self.back.replace(new)
+    }
+
+    /// Promote the incoming (`back`) engine to `front`, retaining the old
+    /// front in `back`, and clear the fade state.
+    fn finish_fade(&mut self) {
+        if let Some(incoming) = self.back.take() {
+            let old_front = std::mem::replace(&mut self.front, incoming);
+            self.back = Some(old_front);
+        }
+        self.fade = None;
+    }
+
+    /// Start the queued switch, if any, from the now-audible engine.
+    fn start_pending(&mut self) {
+        let Some((next, duration_samples)) = self.pending.take() else {
+            return;
+        };
+        // Queuing emptied `spare` (the request that filled `pending` took it),
+        // so the engine just faded out can park there.
+        debug_assert!(self.spare.is_none(), "pending and spare both held");
+        self.spare = self.back.take();
+        let displaced = self.begin(next, duration_samples);
+        debug_assert!(displaced.is_none(), "back was emptied above");
+    }
+}
+
 /// Click-free IR switcher that blends between two convolvers over a
 /// per-switch duration.
 ///
-/// `front` is the audible engine; `back` is idle, or the incoming side of an
-/// active fade.  A completed fade swaps the two so `front` always holds the
-/// currently-audible IR.
+/// [`FadeSlots`] decides which engines are audible and with what gains; this
+/// type renders them into pre-allocated scratch and blends.
 pub struct SlotCrossfader<T: MonoConvolver> {
-    front: T,
-    /// Incoming / retired engine.  `Some` while (and after) a fade; the old
-    /// front is retained here so the caller can reclaim it.
-    back: Option<T>,
+    slots: FadeSlots<T>,
     block_size: usize,
     front_buf: Vec<f32>,
     back_buf: Vec<f32>,
-    fade: Option<Fade>,
 }
 
 impl<T: MonoConvolver> SlotCrossfader<T> {
@@ -140,12 +342,10 @@ impl<T: MonoConvolver> SlotCrossfader<T> {
         let block_size = front.block_size();
         assert!(block_size > 0, "convolver block_size must be > 0");
         Self {
-            front,
-            back: None,
+            slots: FadeSlots::new(front),
             block_size,
             front_buf: vec![0.0; block_size],
             back_buf: vec![0.0; block_size],
-            fade: None,
         }
     }
 
@@ -158,21 +358,27 @@ impl<T: MonoConvolver> SlotCrossfader<T> {
     /// Whether a fade is currently in progress.
     #[inline]
     pub fn is_fading(&self) -> bool {
-        self.fade.is_some()
+        self.slots.is_fading()
     }
 
     /// Samples remaining in the active fade, or `None` if not fading.
     #[inline]
     pub fn fade_remaining(&self) -> Option<usize> {
-        self.fade.as_ref().map(|f| f.remaining)
+        self.slots.fade_remaining()
     }
 
-    /// Start fading to `new` over `duration_samples`, returning the convolver
+    /// Whether a switch is queued behind the running fade.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.slots.has_pending()
+    }
+
+    /// Start fading to `new` over `duration_samples`, returning a convolver
     /// that is no longer needed (so the caller can drop it off-thread).
     ///
     /// - `duration_samples == 0` performs an instant swap (may click).
-    /// - If a fade is already running it is collapsed to completion first, so
-    ///   rapid switches always fade *from the currently-audible IR*.
+    /// - If a fade is already running, `new` is queued and fades in when it
+    ///   ends — never cutting the running fade (see the module docs).
     ///
     /// **Real-time safe** — moves convolvers, never allocates.
     ///
@@ -185,40 +391,15 @@ impl<T: MonoConvolver> SlotCrossfader<T> {
             self.block_size,
             "start_fade: block_size mismatch"
         );
-
-        // Collapse any in-flight fade so `front` is the truly-audible engine.
-        if self.fade.is_some() {
-            self.finish_fade();
-        }
-
-        if duration_samples == 0 {
-            // Instant switch: `new` becomes front; the old front is retired to
-            // `back` and whatever `back` held is handed back to the caller.
-            let old_front = std::mem::replace(&mut self.front, new);
-            return self.back.replace(old_front);
-        }
-
-        let step = FRAC_PI_2 / duration_samples as f32;
-        self.fade = Some(Fade {
-            c: 1.0,
-            s: 0.0,
-            cos_d: step.cos(),
-            sin_d: step.sin(),
-            remaining: duration_samples,
-        });
-        // Install the incoming engine; return the previous back occupant.
-        self.back.replace(new)
+        self.slots.start_fade(new, duration_samples)
     }
 
-    /// Clear both engines' state and abort any active fade.
+    /// Settle on the newest requested convolver (no fade) and clear the
+    /// engines' state.
     ///
     /// **Real-time safe** — no allocation.
     pub fn reset(&mut self) {
-        self.front.reset();
-        if let Some(back) = self.back.as_mut() {
-            back.reset();
-        }
-        self.fade = None;
+        self.slots.reset(T::reset);
     }
 
     /// Render one block into `output` (overwriting it).
@@ -233,57 +414,24 @@ impl<T: MonoConvolver> SlotCrossfader<T> {
         debug_assert_eq!(input.len(), output.len(), "input/output length mismatch");
         debug_assert!(output.len() <= self.block_size, "block exceeds block_size");
         let n = output.len().min(self.block_size);
+        let (input, output) = (&input[..n], &mut output[..n]);
 
         // Fast path: no fade — render the audible engine straight to output.
-        let Some(fade) = self.fade.as_mut() else {
-            self.front.process_block(&input[..n], &mut output[..n]);
+        let Some((front, back)) = self.slots.fading_pair_mut() else {
+            self.slots.front_mut().process_block(input, output);
             return;
         };
 
-        // Fade active: render both engines into scratch, then blend.  `back`
-        // is guaranteed `Some` here (set together with `fade` in start_fade).
-        self.front
-            .process_block(&input[..n], &mut self.front_buf[..n]);
-        let back = self
-            .back
-            .as_mut()
-            .expect("fade active without a back convolver");
-        back.process_block(&input[..n], &mut self.back_buf[..n]);
+        // Fade active: render both engines into scratch, then blend.
+        let (front_buf, back_buf) = (&mut self.front_buf[..n], &mut self.back_buf[..n]);
+        front.process_block(input, front_buf);
+        back.process_block(input, back_buf);
 
-        let output = &mut output[..n];
-        // Samples covered by the blend before the fade completes this block.
-        let blended = fade.remaining.min(n);
-
-        let (out_blend, out_tail) = output.split_at_mut(blended);
-        for ((out, &front), &back) in out_blend
-            .iter_mut()
-            .zip(&self.front_buf[..blended])
-            .zip(&self.back_buf[..blended])
-        {
-            *out = fade.c * front + fade.s * back;
-            // Rotate (c, s) by one step: (cos θ, sin θ) → (cos θ+step, sin θ+step).
-            let next_c = fade.c * fade.cos_d - fade.s * fade.sin_d;
-            let next_s = fade.s * fade.cos_d + fade.c * fade.sin_d;
-            fade.c = next_c;
-            fade.s = next_s;
-        }
+        let blended = self.slots.blend(n, |index, front_gain, back_gain| {
+            output[index] = front_gain * front_buf[index] + back_gain * back_buf[index];
+        });
         // Any samples past fade completion belong entirely to the incoming IR.
-        out_tail.copy_from_slice(&self.back_buf[blended..n]);
-
-        fade.remaining -= blended;
-        if fade.remaining == 0 {
-            self.finish_fade();
-        }
-    }
-
-    /// Promote the incoming (`back`) engine to `front`, retaining the old
-    /// front in `back`, and clear the fade state.
-    fn finish_fade(&mut self) {
-        if let Some(incoming) = self.back.take() {
-            let old_front = std::mem::replace(&mut self.front, incoming);
-            self.back = Some(old_front);
-        }
-        self.fade = None;
+        output[blended..].copy_from_slice(&back_buf[blended..]);
     }
 }
 
@@ -457,31 +605,215 @@ mod tests {
         }
     }
 
+    /// Render `blocks` blocks of `block` samples, calling `before_block`
+    /// first, and return the concatenated output.
+    fn render(
+        xf: &mut SlotCrossfader<ConstConvolver>,
+        block: usize,
+        blocks: usize,
+        mut before_block: impl FnMut(usize, &mut SlotCrossfader<ConstConvolver>),
+    ) -> Vec<f32> {
+        let mut collected = Vec::with_capacity(block * blocks);
+        let mut out = vec![0.0; block];
+        for index in 0..blocks {
+            before_block(index, xf);
+            xf.process(&vec![0.0; block], &mut out);
+            collected.extend_from_slice(&out);
+        }
+        collected
+    }
+
+    /// Largest sample-to-sample jump in `signal`.
+    fn max_step(signal: &[f32]) -> f32 {
+        signal
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    /// A second switch halfway through a fade does not jump: the running
+    /// fade completes, then the new IR fades in from the audible one.
+    ///
+    /// With A = 3 and B = −3, halfway (θ = π/4) the blend sits at 0; the old
+    /// "collapse" jumped straight to −3.
     #[test]
-    fn restarting_mid_fade_collapses_the_previous_one() {
+    fn switch_mid_fade_is_continuous() {
+        let block = 8;
+        let duration = 32;
+        let mut xf = SlotCrossfader::new(ConstConvolver::new(3.0, block));
+        xf.start_fade(ConstConvolver::new(-3.0, block), duration);
+
+        let output = render(&mut xf, block, 16, |index, xf| {
+            if index == 2 {
+                // Halfway through A→B.
+                assert!(
+                    xf.start_fade(ConstConvolver::new(1.0, block), duration)
+                        .is_none()
+                );
+            }
+        });
+
+        // Equal-power slope bound: |dθ| = π/(2·duration) per sample, times the
+        // spread between the two engines' levels (6 for A→B, 4 for B→C).
+        let bound = 6.0 * FRAC_PI_2 / duration as f32 + EPSILON;
+        let step = max_step(&output);
+        assert!(step <= bound, "jump of {step} > slope bound {bound}");
+        // Both fades ran in full: A→B then B→C, landing on C.
+        assert!((output[duration - 1] - (-3.0)).abs() < 0.5);
+        assert_eq!(*output.last().unwrap(), 1.0);
+        assert!(!xf.is_fading());
+    }
+
+    /// A switch mid-fade is queued: the running fade keeps its remaining
+    /// count, and the queued fade starts with its own duration when it ends.
+    #[test]
+    fn switch_mid_fade_waits_for_the_running_fade() {
         let block = 8;
         let mut xf = SlotCrossfader::new(ConstConvolver::new(1.0, block));
-        // Start A→B, advance one block (still fading).
         xf.start_fade(ConstConvolver::new(2.0, block), block * 4);
         let mut out = vec![0.0; block];
         xf.process(&vec![0.0; block], &mut out);
-        assert!(xf.is_fading());
 
-        // Start a second fade before the first finished: the displaced engine
-        // is returned so the caller can reclaim it.
-        let displaced = xf.start_fade(ConstConvolver::new(3.0, block), block);
-        assert!(displaced.is_some(), "collapsed fade must return an engine");
-        assert!(xf.is_fading());
+        xf.start_fade(ConstConvolver::new(3.0, block), block * 2);
+        assert!(xf.has_pending());
+        assert_eq!(
+            xf.fade_remaining(),
+            Some(block * 3),
+            "running fade restarted"
+        );
+
+        for _ in 0..3 {
+            xf.process(&vec![0.0; block], &mut out);
+        }
+        // First fade done (its last block still blends, ending near 2.0); the
+        // queued one started from the audible IR.
+        assert!(!xf.has_pending());
+        assert_eq!(xf.fade_remaining(), Some(block * 2));
+        assert!((out[block - 1] - 2.0).abs() < 0.1, "{out:?}");
+
+        for _ in 0..3 {
+            xf.process(&vec![0.0; block], &mut out);
+        }
+        assert_eq!(out, vec![3.0; block]);
     }
 
+    /// Rapid switches: each newer request replaces the queued one, which was
+    /// never audible and is handed straight back; the last request wins.
     #[test]
-    fn reset_aborts_fade_and_resets_engines() {
+    fn newer_request_replaces_queued_one() {
+        let block = 8;
+        let mut xf = SlotCrossfader::new(ConstConvolver::new(1.0, block));
+        xf.start_fade(ConstConvolver::new(2.0, block), block);
+        assert!(
+            xf.start_fade(ConstConvolver::new(3.0, block), block)
+                .is_none()
+        );
+        let replaced = xf.start_fade(ConstConvolver::new(4.0, block), block);
+        assert_eq!(replaced.map(|engine| engine.value), Some(3.0));
+
+        let output = render(&mut xf, block, 3, |_, _| {});
+        assert!(
+            output.iter().all(|&sample| sample != 3.0),
+            "replaced IR was heard"
+        );
+        assert_eq!(*output.last().unwrap(), 4.0);
+    }
+
+    /// Every engine leaves through a `start_fade` return value — none is
+    /// dropped inside the crossfader — and at most two idle ones are held.
+    #[test]
+    fn retired_engines_are_handed_back_not_dropped() {
+        let block = 4;
+        let mut xf = SlotCrossfader::new(ConstConvolver::new(1.0, block));
+        let mut out = vec![0.0; block];
+
+        // 1→2 fading, 3 queued; the fade ends and 2→3 starts, parking 1.
+        assert!(
+            xf.start_fade(ConstConvolver::new(2.0, block), block)
+                .is_none()
+        );
+        assert!(
+            xf.start_fade(ConstConvolver::new(3.0, block), block)
+                .is_none()
+        );
+        xf.process(&vec![0.0; block], &mut out);
+        assert!(xf.is_fading() && !xf.has_pending());
+
+        // A switch during 2→3 queues 4 and hands back the parked 1.
+        let parked = xf.start_fade(ConstConvolver::new(4.0, block), block);
+        assert_eq!(parked.map(|engine| engine.value), Some(1.0));
+
+        // 2→3 ends, 3→4 starts and parks 2; 3→4 ends with 3 retired in back.
+        for _ in 0..3 {
+            xf.process(&vec![0.0; block], &mut out);
+        }
+        assert!(!xf.is_fading());
+        assert_eq!(out, vec![4.0; block]);
+
+        // Idle switch: returns the retired back occupant (3); 2 stays parked.
+        let retired = xf.start_fade(ConstConvolver::new(5.0, block), block);
+        assert_eq!(retired.map(|engine| engine.value), Some(3.0));
+        // Mid-fade switch: hands back the parked 2.
+        let parked = xf.start_fade(ConstConvolver::new(6.0, block), block);
+        assert_eq!(parked.map(|engine| engine.value), Some(2.0));
+    }
+
+    /// `reset` settles on the newest request — finishing the fade and
+    /// applying a queued switch at once — and resets the rendered engines.
+    #[test]
+    fn reset_settles_on_newest_request_and_resets_engines() {
         let block = 4;
         let mut xf = SlotCrossfader::new(ConstConvolver::new(1.0, block));
         xf.start_fade(ConstConvolver::new(2.0, block), block * 2);
-        assert!(xf.is_fading());
+        xf.start_fade(ConstConvolver::new(3.0, block), block * 2);
+        assert!(xf.is_fading() && xf.has_pending());
+
+        xf.reset();
+        assert!(!xf.is_fading() && !xf.has_pending());
+        assert_eq!(xf.slots.front.value, 3.0);
+        assert_eq!(xf.slots.front.reset_count, 1);
+
+        let mut out = vec![0.0; block];
+        xf.process(&vec![0.0; block], &mut out);
+        assert_eq!(out, vec![3.0; block]);
+    }
+
+    /// Without a queued switch, `reset` completes the fade to the incoming
+    /// IR instead of falling back to the outgoing one.
+    #[test]
+    fn reset_mid_fade_keeps_incoming_ir() {
+        let block = 4;
+        let mut xf = SlotCrossfader::new(ConstConvolver::new(1.0, block));
+        xf.start_fade(ConstConvolver::new(2.0, block), block * 2);
         xf.reset();
         assert!(!xf.is_fading());
+        let mut out = vec![0.0; block];
+        xf.process(&vec![0.0; block], &mut out);
+        assert_eq!(out, vec![2.0; block]);
+    }
+
+    /// `FadeSlots` alone: `blend` reports the blended count and the gains it
+    /// walks are the equal-power pair.
+    #[test]
+    fn fade_slots_blend_walks_equal_power_gains() {
+        let mut slots = FadeSlots::new('a');
+        assert_eq!(slots.blend(4, |_, _, _| panic!("idle")), 0);
+        assert!(slots.start_fade('b', 6).is_none());
+        assert_eq!(
+            slots.fading_pair_mut().map(|(f, b)| (*f, *b)),
+            Some(('a', 'b'))
+        );
+
+        let mut gains = Vec::new();
+        let blended = slots.blend(8, |index, front, back| gains.push((index, front, back)));
+        assert_eq!(blended, 6);
+        for (index, front, back) in gains {
+            let theta = index as f32 * FRAC_PI_2 / 6.0;
+            assert!((front - theta.cos()).abs() < EPSILON);
+            assert!((back - theta.sin()).abs() < EPSILON);
+        }
+        assert!(!slots.is_fading());
+        assert_eq!(*slots.front_mut(), 'b');
     }
 
     #[test]

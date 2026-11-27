@@ -5,12 +5,11 @@
 //! it needs a two-in/two-out primitive.  [`StereoConvolve`] unifies the crate's
 //! [`StereoConvolver`] (2-channel IR) and [`TrueStereoConvolver`] (4-channel IR
 //! with cross-feed), and [`StereoSlotCrossfader`] blends between two of them
-//! click-free using the same equal-power rotation recurrence as the Phase-0
-//! mono crossfader.
-
-use std::f32::consts::FRAC_PI_2;
+//! click-free on top of the Phase-0 [`FadeSlots`] — the same equal-power
+//! curve and mid-fade queuing as the mono crossfader.
 
 use rt_fft_convolver::{StereoConvolver, TrueStereoConvolver};
+use rt_ir_plugin_core::crossfade::FadeSlots;
 
 /// A two-in/two-out convolver the reverb can render and crossfade.
 ///
@@ -95,28 +94,19 @@ impl StereoConvolve for ReverbConvolver {
     }
 }
 
-/// In-flight equal-power fade state (see the Phase-0 mono crossfader for the
-/// rotation-recurrence derivation).
-struct Fade {
-    c: f32,
-    s: f32,
-    cos_d: f32,
-    sin_d: f32,
-    remaining: usize,
-}
-
 /// Click-free switcher between two [`StereoConvolve`]rs with a per-fade
 /// duration.  Longer fades than the cab (reverb tails need it).
+///
+/// [`FadeSlots`] owns the engines and the fade gains; this type renders both
+/// sides into pre-allocated scratch and blends them.
 pub struct StereoSlotCrossfader<T: StereoConvolve> {
-    front: T,
-    back: Option<T>,
+    slots: FadeSlots<T>,
     block_size: usize,
     // Per-side scratch for the two engines during a fade.
     fl: Vec<f32>,
     fr: Vec<f32>,
     bl: Vec<f32>,
     br: Vec<f32>,
-    fade: Option<Fade>,
 }
 
 impl<T: StereoConvolve> StereoSlotCrossfader<T> {
@@ -127,25 +117,30 @@ impl<T: StereoConvolve> StereoSlotCrossfader<T> {
         let block_size = front.block_size();
         assert!(block_size > 0, "convolver block_size must be > 0");
         Self {
-            front,
-            back: None,
+            slots: FadeSlots::new(front),
             block_size,
             fl: vec![0.0; block_size],
             fr: vec![0.0; block_size],
             bl: vec![0.0; block_size],
             br: vec![0.0; block_size],
-            fade: None,
         }
     }
 
     /// Whether a fade is currently in progress.
     #[inline]
     pub fn is_fading(&self) -> bool {
-        self.fade.is_some()
+        self.slots.is_fading()
     }
 
-    /// Start fading to `new` over `duration_samples`, returning the retired
-    /// convolver for off-thread disposal.  `0` = instant swap.
+    /// Whether a switch is queued behind the running fade.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.slots.has_pending()
+    }
+
+    /// Start fading to `new` over `duration_samples`, returning a convolver
+    /// that is no longer needed, for off-thread disposal.  `0` = instant
+    /// swap.  During a fade, `new` is queued and fades in when it ends.
     ///
     /// **Real-time safe** — moves convolvers, never allocates.
     ///
@@ -158,80 +153,41 @@ impl<T: StereoConvolve> StereoSlotCrossfader<T> {
             self.block_size,
             "start_fade: block_size mismatch"
         );
-        if self.fade.is_some() {
-            self.finish_fade();
-        }
-        if duration_samples == 0 {
-            let old_front = std::mem::replace(&mut self.front, new);
-            return self.back.replace(old_front);
-        }
-        let step = FRAC_PI_2 / duration_samples as f32;
-        self.fade = Some(Fade {
-            c: 1.0,
-            s: 0.0,
-            cos_d: step.cos(),
-            sin_d: step.sin(),
-            remaining: duration_samples,
-        });
-        self.back.replace(new)
+        self.slots.start_fade(new, duration_samples)
     }
 
-    /// Clear both engines and abort any active fade.  **Real-time safe.**
+    /// Settle on the newest requested convolver (no fade) and clear the
+    /// engines' state.  **Real-time safe.**
     pub fn reset(&mut self) {
-        self.front.reset();
-        if let Some(b) = self.back.as_mut() {
-            b.reset();
-        }
-        self.fade = None;
+        self.slots.reset(T::reset);
     }
 
     /// Render one stereo block, blending during a fade.  **Real-time safe.**
     pub fn process(&mut self, in_l: &[f32], in_r: &[f32], out_l: &mut [f32], out_r: &mut [f32]) {
-        let Some(fade) = self.fade.as_mut() else {
-            self.front.process(in_l, in_r, out_l, out_r);
+        let Some((front, back)) = self.slots.fading_pair_mut() else {
+            self.slots.front_mut().process(in_l, in_r, out_l, out_r);
             return;
         };
 
-        self.front.process(in_l, in_r, &mut self.fl, &mut self.fr);
-        let back = self
-            .back
-            .as_mut()
-            .expect("fade active without a back convolver");
-        back.process(in_l, in_r, &mut self.bl, &mut self.br);
+        let (fl, fr, bl, br) = (&mut self.fl, &mut self.fr, &mut self.bl, &mut self.br);
+        front.process(in_l, in_r, fl, fr);
+        back.process(in_l, in_r, bl, br);
 
         let n = out_l.len();
-        let blended = fade.remaining.min(n);
-        for i in 0..blended {
-            out_l[i] = fade.c * self.fl[i] + fade.s * self.bl[i];
-            out_r[i] = fade.c * self.fr[i] + fade.s * self.br[i];
-            let next_c = fade.c * fade.cos_d - fade.s * fade.sin_d;
-            let next_s = fade.s * fade.cos_d + fade.c * fade.sin_d;
-            fade.c = next_c;
-            fade.s = next_s;
-        }
+        let blended = self.slots.blend(n, |i, front_gain, back_gain| {
+            out_l[i] = front_gain * fl[i] + back_gain * bl[i];
+            out_r[i] = front_gain * fr[i] + back_gain * br[i];
+        });
         // Past completion: fully the incoming (back) convolver.
-        out_l[blended..n].copy_from_slice(&self.bl[blended..n]);
-        out_r[blended..n].copy_from_slice(&self.br[blended..n]);
-
-        fade.remaining -= blended;
-        if fade.remaining == 0 {
-            self.finish_fade();
-        }
-    }
-
-    /// Promote the incoming engine to `front`, retaining the old front.
-    fn finish_fade(&mut self) {
-        if let Some(incoming) = self.back.take() {
-            let old_front = std::mem::replace(&mut self.front, incoming);
-            self.back = Some(old_front);
-        }
-        self.fade = None;
+        out_l[blended..n].copy_from_slice(&bl[blended..n]);
+        out_r[blended..n].copy_from_slice(&br[blended..n]);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::FRAC_PI_2;
 
     const BLOCK: usize = 8;
     const EPS: f32 = 1e-4;
@@ -301,12 +257,50 @@ mod tests {
         assert!(!xf.is_fading(), "single-block fade completes");
     }
 
+    /// A switch halfway through a fade is queued, not collapsed: both
+    /// channels stay continuous and land on the newest IR.  Halfway through
+    /// (3, −3) → (−3, 3) both sides sit at 0; collapsing jumped them to ±3.
     #[test]
-    fn restarting_mid_fade_returns_retired() {
+    fn switch_mid_fade_is_continuous_on_both_channels() {
+        let duration = BLOCK * 4;
+        let mut xf = StereoSlotCrossfader::new(c(3.0, -3.0));
+        xf.start_fade(c(-3.0, 3.0), duration);
+
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        for index in 0..16 {
+            if index == 2 {
+                assert!(xf.start_fade(c(1.0, 2.0), duration).is_none());
+                assert!(xf.has_pending());
+            }
+            xf.process(&[0.0; BLOCK], &[0.0; BLOCK], &mut l, &mut r);
+            left.extend_from_slice(&l);
+            right.extend_from_slice(&r);
+        }
+
+        // Equal-power slope bound for a level spread of 6 between engines.
+        let bound = 6.0 * FRAC_PI_2 / duration as f32 + EPS;
+        for channel in [&left, &right] {
+            let step = channel
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).abs())
+                .fold(0.0, f32::max);
+            assert!(step <= bound, "jump of {step} > slope bound {bound}");
+        }
+        assert_eq!((*left.last().unwrap(), *right.last().unwrap()), (1.0, 2.0));
+        assert!(!xf.is_fading());
+    }
+
+    /// `reset` settles on the newest request instead of the outgoing IR.
+    #[test]
+    fn reset_settles_on_newest_request() {
         let mut xf = StereoSlotCrossfader::new(c(1.0, 1.0));
         xf.start_fade(c(2.0, 2.0), BLOCK * 4);
+        xf.start_fade(c(3.0, 4.0), BLOCK * 4);
+        xf.reset();
+        assert!(!xf.is_fading() && !xf.has_pending());
         let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
         xf.process(&[0.0; BLOCK], &[0.0; BLOCK], &mut l, &mut r);
-        assert!(xf.start_fade(c(3.0, 3.0), BLOCK).is_some());
+        assert_eq!((l[0], r[0]), (3.0, 4.0));
     }
 }

@@ -698,11 +698,22 @@ mod tests {
         run(&mut proc, &silence, &silence);
         assert!(proc.consumer.current().expect("payload").conv.is_none());
 
-        // Second activation mid-fade: the previous `back` occupant comes back.
+        // Second activation mid-fade: queued behind the running fade (never
+        // cut), so nothing is retired yet.
         c.activate(1);
         run(&mut proc, &silence, &silence);
         assert!(proc.is_crossfading());
+        assert!(proc.crossfader.has_pending());
         assert_eq!(proc.active_slot(), 1);
+        assert!(proc.consumer.current().expect("payload").conv.is_none());
+
+        // The queued fade starts and parks the initial convolver; the next
+        // activation hands it back.
+        while proc.crossfader.has_pending() {
+            run(&mut proc, &silence, &silence);
+        }
+        c.activate(0);
+        run(&mut proc, &silence, &silence);
         assert!(proc.consumer.current().expect("payload").conv.is_some());
     }
 

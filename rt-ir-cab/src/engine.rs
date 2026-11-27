@@ -813,15 +813,54 @@ mod tests {
         let payload = proc.consumer.current().expect("payload");
         assert!(payload.channels.iter().all(Option::is_none));
 
-        // Second activation mid-fade: the fade collapses, the previous `back`
-        // occupant is retired and handed back in every channel's slot.
+        // Second activation mid-fade: queued behind the running fade, which is
+        // never cut, so nothing is retired yet.
         controller.activate(1);
         let _ = run_block(&mut proc, &input);
         assert!(proc.is_crossfading());
         assert_eq!(proc.active_slot(), 1);
+        assert!(proc.channels.iter().all(|ch| ch.xfade.has_pending()));
+        let payload = proc.consumer.current().expect("payload");
+        assert!(payload.channels.iter().all(Option::is_none));
+
+        // The first fade ends and the queued one starts, parking the initial
+        // silent convolver.  The next activation hands it back in every
+        // channel's slot.
+        while proc.channels[0].xfade.has_pending() {
+            let _ = run_block(&mut proc, &input);
+        }
+        assert!(proc.is_crossfading());
+        controller.activate(0);
+        let _ = run_block(&mut proc, &input);
         let payload = proc.consumer.current().expect("payload");
         assert_eq!(payload.channels.len(), 2);
         assert!(payload.channels.iter().all(Option::is_some));
+    }
+
+    /// Program Changes faster than the crossfade never jump: each switch
+    /// waits for the running fade, so the output stays as smooth as the tone.
+    #[test]
+    fn rapid_slot_switches_are_click_free() {
+        let params = CabParams {
+            crossfade_ms: 5.0, // 240 samples ≈ 3.75 blocks
+            ..flat_params()
+        };
+        let (mut controller, mut proc) = CabController::new(BLOCK, SR, 2, &params);
+        controller.load_slot(0, impulse_ir(2.0)).unwrap();
+        controller.load_slot(1, impulse_ir(-2.0)).unwrap();
+        controller.activate(0);
+
+        let input = tone(BLOCK * 40);
+        let output = render(&mut proc, &input, |index, _| {
+            // Flip slots every two blocks, i.e. twice per crossfade.
+            if (SWITCH_BLOCK..SWITCH_BLOCK + 12).contains(&index) && index % 2 == 0 {
+                controller.activate((index / 2) % 2);
+            }
+        });
+
+        // A collapsed fade between ×2 and ×−2 at the tone crest jumps ≈ 2.
+        let step = max_step(&output, BLOCK * 6);
+        assert!(step < 0.1, "slot-switch click: max step {step}");
     }
 
     // ── Click-free state changes ─────────────────────────────────────────────
