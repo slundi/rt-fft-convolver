@@ -261,7 +261,10 @@ impl UniformPartitionEngine {
     /// tail_engine.process(input, output);     // add FFT tail
     /// ```
     ///
-    /// Both slices must have length equal to [`Self::block_size()`].
+    /// Both slices must have length equal to [`Self::block_size()`].  A block
+    /// of any other length is a caller bug: debug builds assert, release
+    /// builds skip the block (output untouched, state not advanced) rather
+    /// than panic in the overlap-save copy.
     ///
     /// If the IR tail is empty this is a no-op (output is not touched).
     ///
@@ -279,6 +282,12 @@ impl UniformPartitionEngine {
             "process: output length must equal block_size"
         );
 
+        // A partial block cannot be processed: overlap-save slides the window
+        // by exactly `block_size`, so anything else would desynchronise every
+        // later block.  Skipping is the only state-preserving option.
+        if input.len() != self.block_size || output.len() != self.block_size {
+            return;
+        }
         if self.ir_spectra.is_empty() {
             return;
         }
@@ -664,6 +673,50 @@ mod tests {
             out.iter().all(|y| y.is_finite()),
             "non-finite output: {out:?}"
         );
+    }
+
+    // ── Wrong block length ────────────────────────────────────────────────────
+
+    /// Debug builds flag a wrong-length block at the call site.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "input length must equal block_size")]
+    fn wrong_block_length_asserts_in_debug() {
+        let mut engine = UniformPartitionEngine::new(&[1.0f32; 8], 4);
+        engine.process(&[1.0; 3], &mut [0.0; 4]);
+    }
+
+    /// Release builds skip a wrong-length block instead of panicking in the
+    /// overlap-save copy: the output is untouched and the next correct blocks
+    /// render exactly as if the bad one never arrived.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn wrong_block_length_is_skipped_in_release() {
+        let block_size = 4;
+        let ir: Vec<f32> = (0..block_size * 3).map(|k| 1.0 / (k + 1) as f32).collect();
+        let mut engine = UniformPartitionEngine::new(&ir, block_size);
+
+        let mut short_out = [7.0f32; 3];
+        engine.process(&[1.0; 3], &mut short_out);
+        assert_eq!(short_out, [7.0; 3]);
+        let mut long_out = [7.0f32; 6];
+        engine.process(&[1.0; 6], &mut long_out);
+        assert_eq!(long_out, [7.0; 6]);
+        let mut out = [7.0f32; 4];
+        engine.process(&[1.0; 6], &mut out); // input/output disagree
+        assert_eq!(out, [7.0; 4]);
+
+        let input: Vec<f32> = (0..block_size * 5)
+            .map(|n| (n as f32 * 0.7).sin())
+            .collect();
+        let blocks: Vec<&[f32]> = input.chunks(block_size).collect();
+        let mut got = Vec::new();
+        for block in &blocks {
+            let mut buf = vec![0.0f32; block_size];
+            engine.process(block, &mut buf);
+            got.extend_from_slice(&buf);
+        }
+        assert_eq!(got, run_blocks(&ir, block_size, &blocks));
     }
 
     // ── Shared IR spectra ─────────────────────────────────────────────────────

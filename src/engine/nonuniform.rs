@@ -212,13 +212,22 @@ impl NonUniformPartitionEngine {
     /// Process one block of `block_size` input samples, **adding** the
     /// convolution into `output`.
     ///
-    /// Both slices must have length [`Self::block_size`].
+    /// Both slices must have length [`Self::block_size`].  A block of any
+    /// other length is a caller bug: debug builds assert, release builds skip
+    /// the block (output untouched, state not advanced) rather than panic
+    /// while staging it into the large level's window.
     ///
     /// **Real-time safe** — no allocation, no locking, no panics in release
     /// builds.
     pub fn process(&mut self, input: &[f32], output: &mut [f32]) {
         debug_assert_eq!(input.len(), self.block_size, "process: input length");
         debug_assert_eq!(output.len(), self.block_size, "process: output length");
+
+        // Both levels advance in steps of exactly `block_size`; a partial
+        // block would desynchronise them (and overrun the staging window).
+        if input.len() != self.block_size || output.len() != self.block_size {
+            return;
+        }
 
         self.head.process(input, output);
         if let Some(tail) = self.tail.as_mut() {
@@ -412,6 +421,42 @@ mod tests {
             let expected = run_uniform(&ir, block_size, &input);
             assert_close(&format!("ir_len {ir_len}"), &got, &expected, 2e-4);
         }
+    }
+
+    /// Debug builds flag a wrong-length block at the call site.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "process: input length")]
+    fn wrong_block_length_asserts_in_debug() {
+        let block_size = 16;
+        let ir = reverb_ir(LEVEL_RATIO * block_size * 3);
+        let mut engine = NonUniformPartitionEngine::new(&ir, block_size);
+        engine.process(&[1.0; 32], &mut [0.0; 32]);
+    }
+
+    /// Release builds skip a wrong-length block — including an oversized one
+    /// that used to overrun the large level's staging window — and later
+    /// blocks render exactly as if it never arrived.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn wrong_block_length_is_skipped_in_release() {
+        let block_size = 16;
+        let big = LEVEL_RATIO * block_size;
+        let ir = reverb_ir(big * 3 + 5);
+        let mut engine = NonUniformPartitionEngine::new(&ir, block_size);
+
+        for len in [block_size - 1, block_size * 2, big * 2] {
+            let mut out = vec![7.0f32; len];
+            engine.process(&vec![1.0; len], &mut out);
+            assert!(out.iter().all(|&s| s == 7.0), "len {len} touched output");
+        }
+
+        let input = noise(big * 6);
+        let mut got = vec![0.0f32; input.len()];
+        for (block, out) in input.chunks(block_size).zip(got.chunks_mut(block_size)) {
+            engine.process(block, out);
+        }
+        assert_eq!(got, run_nonuniform(&ir, block_size, &input));
     }
 
     /// An impulse comes back as the IR itself, sample for sample — including
