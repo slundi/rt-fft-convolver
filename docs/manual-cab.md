@@ -28,6 +28,8 @@ bursty: the tail FFT runs on the buffer that completes each 512-sample block.
 Eight IR slots, all pre-loaded so switching never drops out on stage.
 
 - **Load**: drag a WAV onto a pad (the file path is saved with the project).
+  Files longer than **10 s**, or float WAVs containing NaN / infinite
+  samples, are refused and the slot keeps its previous IR.
 - **Activate**: click a pad, automate `Current Slot`, or send a MIDI Program
   Change / assigned CC.
 - **Slot Enabled N**: disable a slot to play dry without unloading it.

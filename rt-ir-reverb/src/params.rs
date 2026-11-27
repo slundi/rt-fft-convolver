@@ -7,6 +7,11 @@
 /// Number of IR slots (roadmap: 8).
 pub const NUM_SLOTS: usize = 8;
 
+/// Longest IR file accepted.  Generous for halls, plates and long ambient
+/// tails, but stops a song dropped in by mistake from being partitioned into
+/// tens of thousands of FFT blocks.
+pub const MAX_IR_DURATION: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Crossfade time range in ms (longer than the cab — reverb tails need it).
 pub const CROSSFADE_MS_RANGE: (f32, f32) = (5.0, 500.0);
 /// Pre-delay range in ms.

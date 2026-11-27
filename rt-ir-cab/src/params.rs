@@ -9,6 +9,11 @@
 /// Number of IR slots per plugin (roadmap: 8).
 pub const NUM_SLOTS: usize = 8;
 
+/// Longest IR file accepted.  Cab IRs are tens to hundreds of milliseconds;
+/// the cap stops a song dropped in by mistake from being partitioned into
+/// thousands of FFT blocks.
+pub const MAX_IR_DURATION: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Inclusive `(min, max)` range of the crossfade time in milliseconds.
 pub const CROSSFADE_MS_RANGE: (f32, f32) = (5.0, 200.0);
 /// Inclusive gain range in decibels for the input and output trims.

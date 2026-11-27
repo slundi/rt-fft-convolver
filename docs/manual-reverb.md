@@ -24,6 +24,8 @@ compensation.
 Eight pre-loaded slots, identical behaviour to the cab: drag-to-load, click /
 automation / MIDI PC / CC to activate, per-slot enable, empty = dry, and a
 click-free **crossfade** on switch (up to 500 ms — reverb tails need the room).
+IR files longer than **60 s**, or float WAVs containing NaN / infinite
+samples, are refused and the slot keeps its previous IR.
 
 ## Controls
 

@@ -16,12 +16,23 @@
 //! The loader takes any [`Read`] source — never a path — so file I/O stays in
 //! the caller (the plugin crate) and the decoder is testable from memory.
 //!
+//! # Untrusted input
+//!
+//! IR files are user-supplied (often downloaded) and restored automatically
+//! from project state, so [`load_ir`] validates before anything reaches an
+//! engine: non-finite float samples are rejected
+//! ([`LoadError::NonFiniteSample`]), and so is any file longer than the
+//! caller's `max_duration` ([`LoadError::TooLong`]) — checked from the WAV
+//! header **before** decoding, so an oversized file costs neither the decode
+//! time nor the memory.
+//!
 //! # Example
 //!
 //! ```rust,no_run
+//! # use std::time::Duration;
 //! # use rt_fft_convolver::{load_ir, LoadError};
 //! let file = std::fs::File::open("cabinet.wav")?;
-//! let ir = load_ir(file, 48_000)?;
+//! let ir = load_ir(file, 48_000, Duration::from_secs(10))?;
 //! assert_eq!(ir.sample_rate, 48_000);
 //! assert_eq!(ir.num_channels, 1); // mono IR
 //! let samples: &[f32] = &ir.channels[0];
@@ -29,6 +40,7 @@
 //! ```
 
 use std::io::{BufReader, Read};
+use std::time::Duration;
 
 // rubato re-exports `audioadapter_buffers` so we can reach it through
 // the rubato namespace without adding an extra Cargo dependency.
@@ -73,12 +85,22 @@ pub struct IrData {
 /// The returned [`IrData`] contains one `Vec<f32>` per channel, deinterleaved
 /// and normalised to the `[-1.0, 1.0]` range.
 ///
+/// `max_duration` bounds the IR length (e.g. 10 s for a cab, 60 s for a
+/// reverb).  It is checked against the WAV header before any sample is
+/// decoded.
+///
 /// # Errors
 ///
-/// Returns [`LoadError`] if the stream cannot be read, decoded, or resampled.
-pub fn load_ir<R: Read>(reader: R, target_sample_rate: u32) -> Result<IrData, LoadError> {
+/// Returns [`LoadError`] if the stream cannot be read, decoded, or resampled,
+/// [`LoadError::TooLong`] if it exceeds `max_duration`, and
+/// [`LoadError::NonFiniteSample`] if a float sample is `NaN` or infinite.
+pub fn load_ir<R: Read>(
+    reader: R,
+    target_sample_rate: u32,
+    max_duration: Duration,
+) -> Result<IrData, LoadError> {
     let wav = hound::WavReader::new(BufReader::new(reader)).map_err(LoadError::Hound)?;
-    load_ir_from_wav(wav, target_sample_rate)
+    load_ir_from_wav(wav, target_sample_rate, max_duration)
 }
 
 /// Resample `samples` from `from_rate` Hz to `to_rate` Hz.
@@ -176,12 +198,26 @@ fn resample_into(
 fn load_ir_from_wav<R: Read>(
     mut reader: hound::WavReader<R>,
     target_sample_rate: u32,
+    max_duration: Duration,
 ) -> Result<IrData, LoadError> {
     let spec = reader.spec();
     let file_sample_rate = spec.sample_rate;
     // hound::WavSpec uses `channels` (not `num_channels`)
     let num_channels = spec.channels;
     let num_ch = num_channels as usize;
+
+    // ── Length limit, from the header ─────────────────────────────────────────
+    // hound's sample iterator yields exactly the frame count the data chunk
+    // declares, so checking it here bounds both decode time and memory.
+    let frames = u64::from(reader.duration());
+    let max_frames = (max_duration.as_secs_f64() * f64::from(file_sample_rate)).ceil() as u64;
+    if frames > max_frames {
+        return Err(LoadError::TooLong {
+            frames,
+            sample_rate: file_sample_rate,
+            max_duration,
+        });
+    }
 
     // ── Decode to interleaved f32 ─────────────────────────────────────────────
     let interleaved = decode_samples(&mut reader, &spec)?;
@@ -235,18 +271,33 @@ fn load_ir_from_wav<R: Read>(
 /// | 16-bit int PCM   | `i16`      | ÷ i16::MAX (≈ 3.1e-5)  |
 /// | 24-bit int PCM   | `i32`      | ÷ 2^23                 |
 /// | 32-bit int PCM   | `i32`      | ÷ 2^31                 |
-/// | 32-bit float PCM | `f32`      | as-is                  |
+/// | 32-bit float PCM | `f32`      | as-is, must be finite  |
+///
+/// Integer formats are finite by construction; float samples are checked and
+/// the first `NaN` / `±Inf` aborts the load.
 fn decode_samples<R: Read>(
     reader: &mut hound::WavReader<R>,
     spec: &hound::WavSpec,
 ) -> Result<Vec<f32>, LoadError> {
     use hound::SampleFormat;
 
+    let num_ch = usize::from(spec.channels.max(1));
     match (spec.sample_format, spec.bits_per_sample) {
-        // ── 32-bit float: no conversion needed ───────────────────────────────
+        // ── 32-bit float: no conversion needed, but must be finite ───────────
         (SampleFormat::Float, 32) => reader
             .samples::<f32>()
-            .map(|s| s.map_err(LoadError::Hound))
+            .enumerate()
+            .map(|(index, sample)| {
+                let value = sample.map_err(LoadError::Hound)?;
+                if value.is_finite() {
+                    Ok(value)
+                } else {
+                    Err(LoadError::NonFiniteSample {
+                        frame: index / num_ch,
+                        channel: index % num_ch,
+                    })
+                }
+            })
             .collect(),
 
         // ── 16-bit int: divide by i16::MAX ───────────────────────────────────
@@ -279,6 +330,9 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    /// Generous length limit for tests that are not about the limit.
+    const TEST_MAX_DURATION: Duration = Duration::from_secs(10);
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -439,7 +493,7 @@ mod tests {
     fn load_ir_mono_i16_same_rate() {
         let samples = vec![0.0_f32, 0.5, -0.5, 1.0, -1.0];
         let wav = make_wav_mono_i16(48_000, &samples);
-        let ir = load_ir(wav, 48_000).unwrap();
+        let ir = load_ir(wav, 48_000, TEST_MAX_DURATION).unwrap();
 
         assert_eq!(ir.sample_rate, 48_000);
         assert_eq!(ir.num_channels, 1);
@@ -461,7 +515,7 @@ mod tests {
         let left = vec![1.0_f32, 0.5, 0.0];
         let right = vec![0.0_f32, -0.5, -1.0];
         let wav = make_wav_stereo_i16(44_100, &left, &right);
-        let ir = load_ir(wav, 44_100).unwrap();
+        let ir = load_ir(wav, 44_100, TEST_MAX_DURATION).unwrap();
 
         assert_eq!(ir.num_channels, 2);
         assert_eq!(ir.channels.len(), 2);
@@ -490,7 +544,7 @@ mod tests {
     fn load_ir_float32_exact() {
         let samples = vec![0.123_456_78_f32, -0.987_654_3, 0.5];
         let wav = make_wav_mono_f32(48_000, &samples);
-        let ir = load_ir(wav, 48_000).unwrap();
+        let ir = load_ir(wav, 48_000, TEST_MAX_DURATION).unwrap();
 
         assert_eq!(ir.channels[0], samples, "float32 round-trip must be exact");
     }
@@ -501,15 +555,139 @@ mod tests {
     fn load_ir_from_byte_slice() {
         let samples = vec![1.0_f32, 0.0, -0.25];
         let bytes = make_wav_mono_f32(48_000, &samples).into_inner();
-        let ir = load_ir(bytes.as_slice(), 48_000).unwrap();
+        let ir = load_ir(bytes.as_slice(), 48_000, TEST_MAX_DURATION).unwrap();
         assert_eq!(ir.channels[0], samples);
     }
 
     /// Bytes that are not a WAV stream surface as a `Hound` decode error.
     #[test]
     fn load_ir_rejects_non_wav_bytes() {
-        let err = load_ir(&b"definitely not a RIFF header"[..], 48_000).unwrap_err();
+        let err = load_ir(
+            &b"definitely not a RIFF header"[..],
+            48_000,
+            TEST_MAX_DURATION,
+        )
+        .unwrap_err();
         assert!(matches!(err, LoadError::Hound(_)), "got {err:?}");
+    }
+
+    // ── load_ir — validation of untrusted files ───────────────────────────────
+
+    /// A NaN in a float WAV is rejected, reporting where it was found.
+    #[test]
+    fn load_ir_rejects_nan_sample() {
+        let wav = make_wav_mono_f32(48_000, &[0.5, f32::NAN, 0.1]);
+        let err = load_ir(wav, 48_000, TEST_MAX_DURATION).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::NonFiniteSample {
+                    frame: 1,
+                    channel: 0
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    /// An infinity on the second channel is located by frame and channel.
+    #[test]
+    fn load_ir_rejects_infinite_sample_with_position() {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut buf = Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut buf, spec).unwrap();
+        for value in [0.1f32, 0.2, 0.3, 0.4, 0.5, f32::NEG_INFINITY] {
+            writer.write_sample(value).unwrap();
+        }
+        writer.finalize().unwrap();
+        buf.set_position(0);
+
+        let err = load_ir(buf, 48_000, TEST_MAX_DURATION).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::NonFiniteSample {
+                    frame: 2,
+                    channel: 1
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(err.to_string(), "non-finite sample at frame 2, channel 1");
+    }
+
+    /// One second of audio against a 500 ms limit is refused.
+    #[test]
+    fn load_ir_rejects_ir_longer_than_limit() {
+        let wav = make_wav_mono_i16(48_000, &vec![0.1; 48_000]);
+        let limit = Duration::from_millis(500);
+        let err = load_ir(wav, 48_000, limit).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::TooLong { frames: 48_000, sample_rate: 48_000, max_duration }
+                    if max_duration == limit
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(err.to_string(), "IR too long: 1.0 s (limit 0.5 s)");
+    }
+
+    /// The limit is inclusive and measured at the **file** rate: a 1 s file
+    /// at 44.1 kHz passes a 1 s limit even though it resamples to more frames.
+    #[test]
+    fn load_ir_accepts_ir_exactly_at_limit() {
+        let limit = Duration::from_secs(1);
+        let at_48k = make_wav_mono_i16(48_000, &vec![0.1; 48_000]);
+        assert!(load_ir(at_48k, 48_000, limit).is_ok());
+        let at_44k = make_wav_mono_i16(44_100, &vec![0.1; 44_100]);
+        let ir = load_ir(at_44k, 48_000, limit).unwrap();
+        assert!(ir.channels[0].len() > 44_100);
+    }
+
+    /// A header declaring 10 minutes is refused from the header alone — the
+    /// file holds no sample data at all, so nothing was decoded.
+    #[test]
+    fn load_ir_rejects_oversized_header_before_decoding() {
+        let frames = 10 * 60 * 48_000;
+        let header = header_only_wav(48_000, frames);
+        assert_eq!(header.len(), 44, "no sample data in the stream");
+        let err = load_ir(header.as_slice(), 48_000, TEST_MAX_DURATION).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::TooLong {
+                    frames: 28_800_000,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    /// A 44-byte mono 16-bit PCM WAV header declaring `frames` frames of data
+    /// that is not actually present.
+    fn header_only_wav(sample_rate: u32, frames: u32) -> Vec<u8> {
+        let data_len = frames * 2;
+        let mut bytes = Vec::with_capacity(44);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk size
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+        bytes.extend_from_slice(&2u16.to_le_bytes()); // block align
+        bytes.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes
     }
 
     // ── load_ir — resampling ──────────────────────────────────────────────────
@@ -523,7 +701,7 @@ mod tests {
 
         let input: Vec<f32> = (0..n).map(|i| i as f32 / n as f32).collect();
         let wav = make_wav_mono_i16(wav_sr, &input);
-        let ir = load_ir(wav, target_sr).unwrap();
+        let ir = load_ir(wav, target_sr, TEST_MAX_DURATION).unwrap();
 
         let expected_len = (n as f64 * target_sr as f64 / wav_sr as f64).round() as usize;
         assert_eq!(ir.sample_rate, target_sr);
@@ -545,7 +723,7 @@ mod tests {
         let left = vec![0.5_f32; n];
         let right = vec![-0.5_f32; n];
         let wav = make_wav_stereo_i16(wav_sr, &left, &right);
-        let ir = load_ir(wav, target_sr).unwrap();
+        let ir = load_ir(wav, target_sr, TEST_MAX_DURATION).unwrap();
 
         // rubato's process_all_into_buffer uses ceil() for the expected output length.
         let expected_len = (n as f64 * target_sr as f64 / wav_sr as f64).ceil() as usize;
@@ -559,7 +737,7 @@ mod tests {
     fn load_ir_no_resample_when_rates_match() {
         let samples = vec![1.0_f32, -1.0, 0.5, -0.5];
         let wav = make_wav_mono_f32(48_000, &samples);
-        let ir = load_ir(wav, 48_000).unwrap();
+        let ir = load_ir(wav, 48_000, TEST_MAX_DURATION).unwrap();
         assert_eq!(ir.channels[0], samples);
     }
 
@@ -639,7 +817,7 @@ mod tests {
         let ch2: Vec<f32> = vec![0.75_f32; n];
         let ch3: Vec<f32> = vec![-0.75_f32; n];
         let wav = make_wav_multi_i16(wav_sr, &[&ch0, &ch1, &ch2, &ch3]);
-        let ir = load_ir(wav, target_sr).unwrap();
+        let ir = load_ir(wav, target_sr, TEST_MAX_DURATION).unwrap();
 
         let expected_len = (n as f64 * target_sr as f64 / wav_sr as f64).ceil() as usize;
         assert_eq!(ir.num_channels, 4);

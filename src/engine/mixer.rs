@@ -18,6 +18,10 @@
 //! If the IR is silent (all zeros) the gain defaults to 1.0 to avoid
 //! a division-by-zero.
 //!
+//! The gain is capped at [`MAX_IR_GAIN_DB`] (+24 dB).  An almost-silent IR
+//! (energy `1e-12`) would otherwise get `1e6` — **+120 dB** — on its wet path:
+//! a danger to ears and monitors, from a user-supplied file.
+//!
 //! # Dry / Wet
 //!
 //! The `dry_wet` parameter (0.0 = fully dry, 1.0 = fully wet) uses an
@@ -35,6 +39,12 @@
 //!
 //! [`process`]: Mixer::process
 
+use crate::utils::gain::db_to_linear;
+
+/// Upper bound on the normalization gain, in dB.  Normalization is meant to
+/// level typical IRs, not to boost a near-silent file by 100 dB.
+pub const MAX_IR_GAIN_DB: f32 = 24.0;
+
 /// Gain staging and dry/wet mixer for a convolution signal path.
 ///
 /// Instantiate once on a **non-real-time** thread, then call [`process`] from
@@ -47,11 +57,12 @@
 /// where:
 /// - `dry_gain = cos(dry_wet × π/2)`
 /// - `wet_gain = sin(dry_wet × π/2) × ir_gain`
-/// - `ir_gain  = 1 / ‖ir‖₂`
+/// - `ir_gain  = min(1 / ‖ir‖₂, +24 dB)` (see [`MAX_IR_GAIN_DB`])
 ///
 /// [`process`]: Mixer::process
 pub struct Mixer {
-    /// Reciprocal of the IR's L2-norm, computed once at construction.
+    /// Reciprocal of the IR's L2-norm (capped at [`MAX_IR_GAIN_DB`]),
+    /// computed once at construction.
     ir_gain: f32,
 
     /// Equal-power dry coefficient: `cos(dry_wet × π/2)`.
@@ -75,9 +86,10 @@ impl Mixer {
         // L2-norm of the IR: sqrt( Σ h[n]² ).
         // Squaring first avoids repeated sqrt calls and stays numerically stable.
         let energy: f32 = ir.iter().map(|&x| x * x).sum();
-        // Guard against silent / empty IR to avoid a divide-by-zero.
+        // Guard against silent / empty IR to avoid a divide-by-zero, and cap
+        // the boost so a near-silent IR cannot add +100 dB.
         let ir_gain = if energy > 0.0 {
-            1.0 / energy.sqrt()
+            (1.0 / energy.sqrt()).min(db_to_linear(MAX_IR_GAIN_DB))
         } else {
             1.0
         };
@@ -104,7 +116,8 @@ impl Mixer {
         self.wet_gain = theta.sin() * self.ir_gain;
     }
 
-    /// The normalization gain derived from the IR's L2-norm (`1 / ‖ir‖₂`).
+    /// The normalization gain derived from the IR's L2-norm (`1 / ‖ir‖₂`),
+    /// capped at [`MAX_IR_GAIN_DB`].
     ///
     /// This is `1.0` when the IR is silent or empty.
     #[inline]
@@ -203,6 +216,28 @@ mod tests {
     fn empty_ir_gives_gain_one() {
         let m = Mixer::new(&[], 0.0);
         assert_approx("ir_gain", m.ir_gain(), 1.0);
+    }
+
+    /// A near-silent IR (energy 1e-12, which would get 1e6 = +120 dB) is
+    /// capped at +24 dB — and so is the wet coefficient derived from it.
+    #[test]
+    fn near_silent_ir_gain_is_capped() {
+        let cap = crate::db_to_linear(MAX_IR_GAIN_DB);
+        let m = Mixer::new(&[1e-6f32], 1.0);
+        assert_approx("ir_gain", m.ir_gain(), cap);
+        assert_approx("wet_gain", m.wet_gain(), cap);
+        assert!(
+            (cap - 15.848_932).abs() < 1e-3,
+            "+24 dB ≈ ×15.85, got {cap}"
+        );
+    }
+
+    /// Gains just under the cap are left alone (−23 dB IR → +23 dB gain).
+    #[test]
+    fn gain_below_cap_is_unchanged() {
+        let quiet = crate::db_to_linear(-23.0);
+        let m = Mixer::new(&[quiet], 1.0);
+        assert_approx("ir_gain", m.ir_gain(), 1.0 / quiet);
     }
 
     // ── Equal-power crossfade ─────────────────────────────────────────────────

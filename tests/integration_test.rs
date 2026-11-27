@@ -6,8 +6,12 @@
 //! (`UniformPartitionEngine` + `Mixer`).
 
 use std::fs::File;
+use std::time::Duration;
 
 use rt_fft_convolver::{Mixer, OfflineConvolver, UniformPartitionEngine, load_ir, resample};
+
+/// Generous IR length limit — these tests are not about the limit.
+const TEST_MAX_DURATION: Duration = Duration::from_secs(10);
 
 // ─── Local helpers ────────────────────────────────────────────────────────────
 
@@ -116,7 +120,12 @@ fn end_to_end_mono_wav_impulse_response() {
     ];
     write_wav_mono_i16(&path, sample_rate, &ir_samples);
 
-    let ir = load_ir(File::open(&path).expect("open wav"), sample_rate).expect("load_ir");
+    let ir = load_ir(
+        File::open(&path).expect("open wav"),
+        sample_rate,
+        TEST_MAX_DURATION,
+    )
+    .expect("load_ir");
     assert_eq!(ir.sample_rate, sample_rate);
     assert_eq!(ir.num_channels, 1);
     assert_eq!(ir.channels[0].len(), ir_samples.len());
@@ -162,7 +171,12 @@ fn end_to_end_stereo_wav_resamples_both_channels() {
     let right: Vec<f32> = (0..n).map(|i| -(i as f32) / n as f32).collect();
     write_wav_stereo_i16(&path, 44_100, &left, &right);
 
-    let ir = load_ir(File::open(&path).expect("open wav"), 48_000).expect("load_ir");
+    let ir = load_ir(
+        File::open(&path).expect("open wav"),
+        48_000,
+        TEST_MAX_DURATION,
+    )
+    .expect("load_ir");
     assert_eq!(ir.num_channels, 2);
     assert_eq!(ir.channels.len(), 2);
     assert_eq!(ir.sample_rate, 48_000);
@@ -198,7 +212,12 @@ fn end_to_end_mixer_normalises_output_energy() {
     let ir_samples: Vec<f32> = (0..32).map(|i| ((i as f32) * 0.9).sin() * 0.3).collect();
     write_wav_mono_i16(&path, 48_000, &ir_samples);
 
-    let ir = load_ir(File::open(&path).expect("open wav"), 48_000).expect("load_ir");
+    let ir = load_ir(
+        File::open(&path).expect("open wav"),
+        48_000,
+        TEST_MAX_DURATION,
+    )
+    .expect("load_ir");
     let block_size = 8;
     let n_blocks = 8; // enough to flush the tail
     let mut input = vec![0.0f32; block_size * n_blocks];

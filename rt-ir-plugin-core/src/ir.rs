@@ -22,6 +22,7 @@
 //! [`TrueStereoConvolver`]: rt_fft_convolver::TrueStereoConvolver
 
 use std::io::Read;
+use std::time::Duration;
 
 use rt_fft_convolver::{LoadError, load_ir};
 
@@ -40,7 +41,8 @@ pub struct PreparedIr {
 
 impl PreparedIr {
     /// Decode a WAV stream (a `File`, `&[u8]`, …) and resample it to
-    /// `target_sample_rate`.
+    /// `target_sample_rate`, refusing IRs longer than `max_duration` and
+    /// any non-finite sample (the file is untrusted user input).
     ///
     /// **Allocates and blocks on `reader`** — call from the control / worker
     /// thread, never from `process()`.
@@ -48,9 +50,15 @@ impl PreparedIr {
     /// # Errors
     ///
     /// Returns [`LoadError`] if the stream cannot be read, decoded, or
-    /// resampled.
-    pub fn load<R: Read>(reader: R, target_sample_rate: u32) -> Result<Self, LoadError> {
-        let ir = load_ir(reader, target_sample_rate)?;
+    /// resampled, is longer than `max_duration`
+    /// ([`LoadError::TooLong`]), or holds a `NaN` / infinite sample
+    /// ([`LoadError::NonFiniteSample`]).
+    pub fn load<R: Read>(
+        reader: R,
+        target_sample_rate: u32,
+        max_duration: Duration,
+    ) -> Result<Self, LoadError> {
+        let ir = load_ir(reader, target_sample_rate, max_duration)?;
         Ok(Self {
             channels: ir.channels,
             sample_rate: ir.sample_rate,
@@ -117,6 +125,9 @@ impl PreparedIr {
 mod tests {
     use super::*;
 
+    /// Generous length limit for tests that are not about the limit.
+    const TEST_MAX_DURATION: Duration = Duration::from_secs(10);
+
     #[test]
     fn from_channels_reports_shape() {
         let ir = PreparedIr::from_channels(vec![vec![1.0, 0.0, 0.0], vec![0.5, 0.0, 0.0]], 48_000);
@@ -167,7 +178,7 @@ mod tests {
         let samples = [1.0f32, -0.5, 0.25, 0.0];
         let bytes = wav_bytes(48_000, &samples);
 
-        let ir = PreparedIr::load(bytes.as_slice(), 48_000).expect("load wav");
+        let ir = PreparedIr::load(bytes.as_slice(), 48_000, TEST_MAX_DURATION).expect("load wav");
         assert_eq!(ir.num_channels(), 1);
         assert_eq!(ir.sample_rate(), 48_000);
         assert_eq!(ir.len(), samples.len());
@@ -187,15 +198,38 @@ mod tests {
         let frames = 4410; // 100 ms at 44.1 kHz
         let bytes = wav_bytes(44_100, &vec![0.5f32; frames]);
 
-        let ir = PreparedIr::load(bytes.as_slice(), 48_000).expect("load wav");
+        let ir = PreparedIr::load(bytes.as_slice(), 48_000, TEST_MAX_DURATION).expect("load wav");
         assert_eq!(ir.sample_rate(), 48_000);
         let expected = (frames as f64 * 48_000.0 / 44_100.0).round() as usize;
         assert_eq!(ir.len(), expected);
     }
 
+    /// The loader's validation reaches plugin callers: a too-long IR and a
+    /// non-finite sample are both refused with their specific error.
+    #[test]
+    fn load_propagates_validation_errors() {
+        let one_second = wav_bytes(48_000, &vec![0.1f32; 48_000]);
+        let err = PreparedIr::load(one_second.as_slice(), 48_000, Duration::from_millis(100))
+            .unwrap_err();
+        assert!(matches!(err, LoadError::TooLong { .. }), "got {err:?}");
+
+        let poisoned = wav_bytes(48_000, &[0.2, f32::INFINITY]);
+        let err = PreparedIr::load(poisoned.as_slice(), 48_000, TEST_MAX_DURATION).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::NonFiniteSample {
+                    frame: 1,
+                    channel: 0
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
     /// A corrupt stream is reported as an error, never a panic.
     #[test]
     fn load_rejects_garbage() {
-        assert!(PreparedIr::load(&b"not a wav"[..], 48_000).is_err());
+        assert!(PreparedIr::load(&b"not a wav"[..], 48_000, TEST_MAX_DURATION).is_err());
     }
 }

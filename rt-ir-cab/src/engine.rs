@@ -41,7 +41,7 @@ use rt_ir_plugin_core::{
     SlotEvent, db_to_gain, ir_handoff, ms_to_samples,
 };
 
-use crate::params::{CabParams, NUM_SLOTS};
+use crate::params::{CabParams, MAX_IR_DURATION, NUM_SLOTS};
 
 /// A slot's IRs built into ready-to-run convolvers, one per output channel.
 ///
@@ -119,14 +119,16 @@ impl CabController {
     ///
     /// # Errors
     ///
-    /// Returns [`LoadError`] if the file cannot be read, decoded, or resampled.
+    /// Returns [`LoadError`] if the file cannot be read, decoded, or resampled,
+    /// is longer than [`MAX_IR_DURATION`], or holds a non-finite sample — the
+    /// slot is left unchanged.
     pub fn load_slot_from_path(
         &mut self,
         index: usize,
         path: impl AsRef<Path>,
     ) -> Result<(), LoadError> {
         // The plugin crate owns file I/O; the core loader only sees a reader.
-        let ir = PreparedIr::load(File::open(path)?, self.sample_rate)?;
+        let ir = PreparedIr::load(File::open(path)?, self.sample_rate, MAX_IR_DURATION)?;
         let _ = self.load_slot(index, ir); // range already implied by the caller
         Ok(())
     }
@@ -516,6 +518,45 @@ mod tests {
         let err = controller.load_slot_from_path(0, &missing).unwrap_err();
         assert!(matches!(err, LoadError::Io(_)), "got {err:?}");
         assert!(!controller.is_loaded(0));
+    }
+
+    /// A file longer than [`MAX_IR_DURATION`] (here a header declaring 11 s,
+    /// with no sample data behind it) is refused and leaves the slot empty.
+    #[test]
+    fn load_slot_from_path_rejects_overlong_ir() {
+        let (mut controller, _proc) = CabController::new(BLOCK, SR, 2, &flat_params());
+        let declared_frames = 11 * SR;
+        let path =
+            std::env::temp_dir().join(format!("rt-ir-cab-overlong-{}.wav", std::process::id()));
+        std::fs::write(&path, header_only_wav(SR, declared_frames)).unwrap();
+
+        let err = controller.load_slot_from_path(0, &path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            matches!(err, LoadError::TooLong { max_duration, .. } if max_duration == MAX_IR_DURATION),
+            "got {err:?}"
+        );
+        assert!(!controller.is_loaded(0));
+    }
+
+    /// A 44-byte mono 16-bit PCM WAV header declaring `frames` frames of data
+    /// that is not actually present.
+    fn header_only_wav(sample_rate: u32, frames: u32) -> Vec<u8> {
+        let data_len = frames * 2;
+        let mut bytes = Vec::with_capacity(44);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk size
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+        bytes.extend_from_slice(&2u16.to_le_bytes()); // block align
+        bytes.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes
     }
 
     #[test]
