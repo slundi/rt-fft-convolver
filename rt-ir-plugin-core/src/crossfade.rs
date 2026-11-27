@@ -380,18 +380,38 @@ impl<T: MonoConvolver> SlotCrossfader<T> {
     /// - If a fade is already running, `new` is queued and fades in when it
     ///   ends — never cutting the running fade (see the module docs).
     ///
-    /// **Real-time safe** — moves convolvers, never allocates.
+    /// A `new` built for another block size is refused: it is returned
+    /// unused and the current IR keeps playing (see
+    /// [`try_start_fade`](Self::try_start_fade)).  The builders guarantee
+    /// matching sizes, so this only guards against a future bug — and a panic
+    /// here would abort the host (`panic = "abort"`).
+    ///
+    /// **Real-time safe** — moves convolvers, never allocates or panics in
+    /// release builds.
     ///
     /// # Panics
     ///
-    /// Panics if `new.block_size()` differs from this crossfader's block size.
+    /// In debug builds only, on a block-size mismatch (to surface the bug).
     pub fn start_fade(&mut self, new: T, duration_samples: usize) -> Option<T> {
-        assert_eq!(
+        debug_assert_eq!(
             new.block_size(),
             self.block_size,
             "start_fade: block_size mismatch"
         );
-        self.slots.start_fade(new, duration_samples)
+        self.try_start_fade(new, duration_samples)
+            .unwrap_or_else(Some)
+    }
+
+    /// [`start_fade`](Self::start_fade) that reports a block-size mismatch
+    /// as `Err(new)` — handing the refused convolver back — instead of
+    /// asserting.  Nothing changes on refusal.
+    ///
+    /// **Real-time safe** — never panics.
+    pub fn try_start_fade(&mut self, new: T, duration_samples: usize) -> Result<Option<T>, T> {
+        if new.block_size() != self.block_size {
+            return Err(new);
+        }
+        Ok(self.slots.start_fade(new, duration_samples))
     }
 
     /// Settle on the newest requested convolver (no fade) and clear the
@@ -790,6 +810,53 @@ mod tests {
         let mut out = vec![0.0; block];
         xf.process(&vec![0.0; block], &mut out);
         assert_eq!(out, vec![2.0; block]);
+    }
+
+    /// A convolver built for another block size is handed back unused; the
+    /// audible IR, the running fade and the queue are untouched.
+    #[test]
+    fn mismatched_block_size_is_refused_not_panicking() {
+        let block = 8;
+        let mut xf = SlotCrossfader::new(ConstConvolver::new(1.0, block));
+        xf.start_fade(ConstConvolver::new(2.0, block), block * 2);
+
+        let refused = xf.try_start_fade(ConstConvolver::new(9.0, block * 2), block);
+        assert_eq!(refused.err().map(|engine| engine.value), Some(9.0));
+        assert_eq!(xf.fade_remaining(), Some(block * 2));
+        assert!(!xf.has_pending());
+
+        let output = render(&mut xf, block, 3, |_, _| {});
+        assert!(output.iter().all(|&sample| sample != 9.0));
+        assert_eq!(*output.last().unwrap(), 2.0);
+    }
+
+    /// A matching convolver goes through `try_start_fade` like `start_fade`.
+    #[test]
+    fn try_start_fade_accepts_matching_block_size() {
+        let mut xf = SlotCrossfader::new(ConstConvolver::new(1.0, 4));
+        let accepted = xf.try_start_fade(ConstConvolver::new(2.0, 4), 4);
+        assert!(matches!(accepted, Ok(None)));
+        assert!(xf.is_fading());
+    }
+
+    /// Debug builds still flag the mismatch loudly.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "block_size mismatch")]
+    fn mismatched_block_size_asserts_in_debug() {
+        let mut xf = SlotCrossfader::new(ConstConvolver::new(1.0, 4));
+        let _ = xf.start_fade(ConstConvolver::new(2.0, 8), 4);
+    }
+
+    /// Release builds refuse silently: the convolver comes back for
+    /// off-thread disposal and the current IR keeps playing.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn mismatched_block_size_is_returned_in_release() {
+        let mut xf = SlotCrossfader::new(ConstConvolver::new(1.0, 4));
+        let returned = xf.start_fade(ConstConvolver::new(2.0, 8), 4);
+        assert_eq!(returned.map(|engine| engine.value), Some(2.0));
+        assert!(!xf.is_fading());
     }
 
     /// `FadeSlots` alone: `blend` reports the blended count and the gains it

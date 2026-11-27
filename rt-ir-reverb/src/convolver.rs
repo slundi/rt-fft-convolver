@@ -142,18 +142,36 @@ impl<T: StereoConvolve> StereoSlotCrossfader<T> {
     /// that is no longer needed, for off-thread disposal.  `0` = instant
     /// swap.  During a fade, `new` is queued and fades in when it ends.
     ///
-    /// **Real-time safe** — moves convolvers, never allocates.
+    /// A `new` built for another block size is refused: returned unused while
+    /// the current IR keeps playing (see
+    /// [`try_start_fade`](Self::try_start_fade)) — a panic would abort the
+    /// host.
+    ///
+    /// **Real-time safe** — moves convolvers, never allocates or panics in
+    /// release builds.
     ///
     /// # Panics
     ///
-    /// Panics if `new.block_size()` differs from this crossfader's.
+    /// In debug builds only, on a block-size mismatch (to surface the bug).
     pub fn start_fade(&mut self, new: T, duration_samples: usize) -> Option<T> {
-        assert_eq!(
+        debug_assert_eq!(
             new.block_size(),
             self.block_size,
             "start_fade: block_size mismatch"
         );
-        self.slots.start_fade(new, duration_samples)
+        self.try_start_fade(new, duration_samples)
+            .unwrap_or_else(Some)
+    }
+
+    /// [`start_fade`](Self::start_fade) that reports a block-size mismatch
+    /// as `Err(new)` instead of asserting.  Nothing changes on refusal.
+    ///
+    /// **Real-time safe** — never panics.
+    pub fn try_start_fade(&mut self, new: T, duration_samples: usize) -> Result<Option<T>, T> {
+        if new.block_size() != self.block_size {
+            return Err(new);
+        }
+        Ok(self.slots.start_fade(new, duration_samples))
     }
 
     /// Settle on the newest requested convolver (no fade) and clear the
@@ -289,6 +307,39 @@ mod tests {
         }
         assert_eq!((*left.last().unwrap(), *right.last().unwrap()), (1.0, 2.0));
         assert!(!xf.is_fading());
+    }
+
+    /// A convolver built for another block size is handed back unused and the
+    /// current IR keeps playing.
+    #[test]
+    fn mismatched_block_size_is_refused_not_panicking() {
+        let mut xf = StereoSlotCrossfader::new(c(1.0, 1.0));
+        let wrong = ConstStereo {
+            vl: 9.0,
+            vr: 9.0,
+            block_size: BLOCK * 2,
+        };
+        let refused = xf.try_start_fade(wrong, BLOCK);
+        assert_eq!(refused.err().map(|engine| engine.vl), Some(9.0));
+        assert!(!xf.is_fading());
+
+        let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        xf.process(&[0.0; BLOCK], &[0.0; BLOCK], &mut l, &mut r);
+        assert_eq!((l[0], r[0]), (1.0, 1.0));
+    }
+
+    /// Debug builds still flag the mismatch loudly.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "block_size mismatch")]
+    fn mismatched_block_size_asserts_in_debug() {
+        let mut xf = StereoSlotCrossfader::new(c(1.0, 1.0));
+        let wrong = ConstStereo {
+            vl: 2.0,
+            vr: 2.0,
+            block_size: BLOCK * 2,
+        };
+        let _ = xf.start_fade(wrong, BLOCK);
     }
 
     /// `reset` settles on the newest request instead of the outgoing IR.
