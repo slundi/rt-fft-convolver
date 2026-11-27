@@ -1,4 +1,4 @@
-//! `cargo xtask` entry point — delegates to NIH-plug's bundler.
+//! `cargo xtask` entry point — delegates to nice-plug's bundler.
 //!
 //! Usage:
 //!
@@ -9,6 +9,6 @@
 //!
 //! Bundles land in `target/bundled/` as `<name>.clap` and `<name>.vst3`.
 
-fn main() -> nih_plug_xtask::Result<()> {
-    nih_plug_xtask::main()
+fn main() -> nice_plug_xtask::Result<()> {
+    nice_plug_xtask::main()
 }

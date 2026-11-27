@@ -7,6 +7,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
-# NIH-plug's bundler: builds the plugin cdylibs and lays out `.clap` / `.vst3`
-# bundles under `target/bundled/` (git-only, like nih-plug itself).
-nih_plug_xtask = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+# nice-plug's bundler: builds the plugin cdylibs and lays out `.clap` / `.vst3`
+# bundles under `target/bundled/`.  It inspects the exported entry points, so it
+# also bundles the plugins still built on nih-plug.
+nice-plug-xtask = "0.1.1"

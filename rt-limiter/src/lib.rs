@@ -3,7 +3,7 @@
 //! # Layout
 //!
 //! Following the sibling `rt-drive` / `rt-physical` convention, the DSP is
-//! **framework-agnostic** and fully unit-testable; the `nih-plug` wrapper is an
+//! **framework-agnostic** and fully unit-testable; the `nice-plug` wrapper is an
 //! optional thin layer:
 //!
 //! - [`params`] — the [`LimiterParams`](params::LimiterParams) model and its
@@ -14,9 +14,9 @@
 //! - [`ui`] — framework-agnostic editor logic (meter ballistics, peak-hold,
 //!   the gain-reduction history ring, readout formatters), `egui`-free and
 //!   unit-tested.
-//! - `plugin` — the actual `nih-plug` `Plugin` implementation, compiled only
+//! - `plugin` — the actual `nice-plug` `Plugin` implementation, compiled only
 //!   with the **`nih`** feature (`cargo build -p rt-limiter --features nih`).
-//!   The Phase-3 `nih-plug-egui` editor is gated behind **`gui`**
+//!   The Phase-3 `nice-plug-egui` editor is gated behind **`gui`**
 //!   (`cargo build -p rt-limiter --features gui`).  Kept off the default build
 //!   so `cargo test` / `clippy` stay fast and offline.
 //!
