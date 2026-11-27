@@ -1,3 +1,5 @@
+use wide::f32x8;
+
 use crate::utils::denormals::flush_non_finite;
 
 /// Time-domain direct convolver for the **head** partition of an Impulse Response.
@@ -44,7 +46,8 @@ use crate::utils::denormals::flush_non_finite;
 /// ```
 ///
 /// The inner dot-product loop then reduces to a plain slice multiply-
-/// accumulate, which LLVM auto-vectorises with SIMD.
+/// accumulate over contiguous memory, which an explicit `f32x8` kernel turns
+/// into SIMD (see `dot`).
 pub struct DirectConvolver {
     /// IR head coefficients h[0..head_len].
     /// h[0] is multiplied by the *current* (newest) input sample, achieving
@@ -175,17 +178,60 @@ impl DirectConvolver {
     }
 }
 
-/// Multiply-accumulate two equal-length slices.
+/// SIMD width of the dot-product kernel: one `f32x8` holds 8 taps.
+const LANES: usize = 8;
+
+/// Independent `f32x8` accumulators in the dot-product kernel.
+const ACCUMULATORS: usize = 4;
+
+/// Multiply-accumulate two slices over their common length.
 ///
-/// Written as an explicit loop so LLVM can auto-vectorise it into SIMD
-/// instructions (AVX/NEON) without `unsafe` intrinsics.
+/// # Why explicit SIMD
+///
+/// A plain `fold(acc + x * h)` is a *strict-order* f32 reduction: each add
+/// depends on the previous one, and since float addition is not associative
+/// LLVM may not reorder it into vector lanes without fast-math.  It compiles
+/// to one scalar multiply-add per tap, serialised on the add latency.  At
+/// `head_len = 512` that is 512 scalar MACs per output sample per channel —
+/// the dominant CPU cost of a zero-latency cab.
+///
+/// Here the reduction order is chosen explicitly:
+///
+/// - taps are processed 8 at a time in `f32x8` lanes (AVX on x86-64 when
+///   enabled, two SSE / NEON halves otherwise — `wide` picks at compile time,
+///   no `unsafe`);
+/// - [`ACCUMULATORS`] independent vector sums break the add dependency chain,
+///   so consecutive multiply-adds overlap in the pipeline;
+/// - the `len % 8` leftover taps are summed in scalar.
+///
+/// The result differs from the strict left-to-right sum only by rounding (the
+/// partial sums are, if anything, more accurate than one long running sum).
 #[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    // `zip` stops at the shorter slice; lengths are always equal here, but
-    // this avoids any bounds-check overhead in the accumulation loop.
-    a.iter()
-        .zip(b.iter())
-        .fold(0.0f32, |acc, (x, h)| acc + x * h)
+    let len = a.len().min(b.len());
+    let (a_vectors, a_tail) = a[..len].as_chunks::<LANES>();
+    let (b_vectors, b_tail) = b[..len].as_chunks::<LANES>();
+
+    let mut sums = [f32x8::ZERO; ACCUMULATORS];
+    let mut a_groups = a_vectors.chunks_exact(ACCUMULATORS);
+    let mut b_groups = b_vectors.chunks_exact(ACCUMULATORS);
+    for (a_group, b_group) in a_groups.by_ref().zip(b_groups.by_ref()) {
+        for ((sum, &taps), &coeffs) in sums.iter_mut().zip(a_group).zip(b_group) {
+            *sum = f32x8::from(taps).mul_add(f32x8::from(coeffs), *sum);
+        }
+    }
+    // Fewer than ACCUMULATORS whole vectors left: one per accumulator.
+    for ((sum, &taps), &coeffs) in sums
+        .iter_mut()
+        .zip(a_groups.remainder())
+        .zip(b_groups.remainder())
+    {
+        *sum = f32x8::from(taps).mul_add(f32x8::from(coeffs), *sum);
+    }
+
+    let vector_sum = ((sums[0] + sums[1]) + (sums[2] + sums[3])).reduce_add();
+    let scalar_sum: f32 = a_tail.iter().zip(b_tail).map(|(x, h)| x * h).sum();
+    vector_sum + scalar_sum
 }
 
 #[cfg(test)]
@@ -440,5 +486,94 @@ mod tests {
         // h[0]=2 → output should be 2*1=2 each sample.
         assert!((out[0] - 2.0).abs() < EPSILON);
         assert!((out[1] - 2.0).abs() < EPSILON);
+    }
+
+    // -----------------------------------------------------------------------
+    // SIMD dot-product kernel
+    // -----------------------------------------------------------------------
+
+    /// Deterministic, sign-varying test data (no `rand` dependency).
+    fn wiggle(len: usize, seed: f32) -> Vec<f32> {
+        (0..len)
+            .map(|index| ((index as f32 + seed) * 0.734).sin() * (1.0 + (index % 5) as f32 * 0.3))
+            .collect()
+    }
+
+    /// The kernel has three paths — full groups of `ACCUMULATORS` vectors,
+    /// leftover whole vectors, and the `len % LANES` scalar tail.  Every
+    /// length from 0 to past two full groups, plus the cab's 512 (and 513),
+    /// must match an `f64` reference to f32 rounding.
+    #[test]
+    fn dot_matches_f64_reference_at_every_simd_edge_length() {
+        let group = LANES * ACCUMULATORS;
+        let lengths = (0..=2 * group + LANES + 3).chain([511, 512, 513]);
+        for len in lengths {
+            let taps = wiggle(len, 0.0);
+            let coeffs = wiggle(len, 17.0);
+            let reference: f64 = taps
+                .iter()
+                .zip(&coeffs)
+                .map(|(&x, &h)| f64::from(x) * f64::from(h))
+                .sum();
+            let magnitude: f64 = taps
+                .iter()
+                .zip(&coeffs)
+                .map(|(&x, &h)| (f64::from(x) * f64::from(h)).abs())
+                .sum();
+            let got = f64::from(dot(&taps, &coeffs));
+            // f32 summation error scales with the sum of |terms|.
+            let tolerance = 1e-6 * magnitude.max(1.0);
+            assert!(
+                (got - reference).abs() <= tolerance,
+                "len {len}: got {got}, reference {reference}"
+            );
+        }
+    }
+
+    /// Like the old `zip`, the kernel works over the common prefix length.
+    #[test]
+    fn dot_uses_the_common_length() {
+        let long: Vec<f32> = (1..=40).map(|value| value as f32).collect();
+        let ones = vec![1.0f32; 35];
+        // Σ 1..=35 = 630, the extra five taps of `long` are ignored.
+        assert_eq!(dot(&long, &ones), 630.0);
+        assert_eq!(dot(&ones, &long), 630.0);
+        assert_eq!(dot(&[], &long), 0.0);
+    }
+
+    /// End to end: heads whose lengths hit each kernel path still convolve
+    /// exactly (vs. an `f64` time-domain reference), across block wraps.
+    #[test]
+    fn convolution_matches_reference_for_simd_edge_head_lengths() {
+        let input = wiggle(700, 3.0);
+        for head_len in [1usize, 7, 8, 9, 31, 32, 33, 40, 64, 100, 512] {
+            let ir = wiggle(head_len, 5.0);
+            let mut conv = DirectConvolver::new(&ir);
+            let mut output = vec![0.0f32; input.len()];
+            // Uneven blocks so the history wraps at varying offsets.
+            let mut start = 0;
+            for chunk in [1usize, 63, 200, 436].into_iter().cycle() {
+                if start == input.len() {
+                    break;
+                }
+                let end = (start + chunk).min(input.len());
+                conv.process(&input[start..end], &mut output[start..end]);
+                start = end;
+            }
+
+            for (index, &got) in output.iter().enumerate() {
+                let (mut reference, mut magnitude) = (0.0f64, 0.0f64);
+                for (tap, &coeff) in ir.iter().enumerate().take(index + 1) {
+                    let term = f64::from(coeff) * f64::from(input[index - tap]);
+                    reference += term;
+                    magnitude += term.abs();
+                }
+                let tolerance = 1e-6 * magnitude.max(1.0);
+                assert!(
+                    (f64::from(got) - reference).abs() <= tolerance,
+                    "head {head_len}, y[{index}]: got {got}, reference {reference}"
+                );
+            }
+        }
     }
 }

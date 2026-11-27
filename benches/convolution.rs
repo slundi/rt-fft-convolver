@@ -10,6 +10,8 @@
 //! * `fdl_accumulate` — the complex-MAC in isolation (the step the
 //!   split-real/imag storage optimisation targets), so a change to the kernel
 //!   is visible without the FFT cost dominating the measurement.
+//! * `direct_head` — `DirectConvolver::process`, the zero-latency head of
+//!   `HybridConvolver`: one `head_len`-tap dot product per output sample.
 //!
 //! Run with `cargo bench`.  The IR / block sizes below mirror a typical guitar
 //! cabinet IR (a few thousand taps) processed at common audio block sizes.
@@ -19,7 +21,9 @@ use std::hint::black_box;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rustfft::num_complex::Complex;
 
-use rt_fft_convolver::{FreqDomainDelayLine, SplitSpectrum, UniformPartitionEngine};
+use rt_fft_convolver::{
+    DirectConvolver, FreqDomainDelayLine, SplitSpectrum, UniformPartitionEngine,
+};
 
 /// Deterministic pseudo-random-ish IR tail of `len` taps (a decaying,
 /// oscillating signal — no `rand` dependency, and stable across runs).
@@ -109,5 +113,32 @@ fn bench_fdl_accumulate(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_partition_process, bench_fdl_accumulate);
+/// Direct-head convolution (`DirectConvolver::process`) — one `head_len`-tap
+/// dot product per output sample, the per-sample cost of `HybridConvolver`'s
+/// zero-latency head.  At `head_len = 512` (the cab's partition size) this is
+/// 512 MACs per sample per channel, so the dot-product kernel dominates.
+fn bench_direct_head(c: &mut Criterion) {
+    const BLOCK_SIZE: usize = 512;
+
+    let mut group = c.benchmark_group("direct_head");
+    for &head_len in &[64usize, 128, 256, 512] {
+        let ir = make_ir(head_len);
+        let input = make_block(BLOCK_SIZE);
+        let mut direct = DirectConvolver::new(&ir);
+        let mut output = vec![0.0f32; BLOCK_SIZE];
+
+        group.throughput(Throughput::Elements((BLOCK_SIZE * head_len) as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(head_len), &head_len, |b, _| {
+            b.iter(|| direct.process(black_box(&input), black_box(&mut output)));
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_partition_process,
+    bench_fdl_accumulate,
+    bench_direct_head
+);
 criterion_main!(benches);
