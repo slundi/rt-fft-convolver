@@ -37,7 +37,10 @@
 //! - [`ChannelLink::Linked`] — peak = `max(|L|, |R|)`, gain applied to L and R.
 //!   Preserves the stereo image; the mastering default.
 //! - [`ChannelLink::MidSide`] — the same, but in the mid/side domain (a matrix
-//!   wrap around the identical single-gain machinery).
+//!   wrap around the identical single-gain machinery).  The peak is
+//!   `|M| + |S|`, which equals `max(|L|, |R|)` of the decoded output, and the
+//!   ceiling clipper and dither run after the decode — so the ceiling holds on
+//!   the L/R the host actually receives.
 //!
 //! Fully-independent per-channel reduction was deferred in Phase 0.
 //!
@@ -64,7 +67,8 @@ use crate::dither::{BitDepth, Dither};
 pub enum ChannelLink {
     /// One gain from `max(|L|, |R|)`, applied to L and R.  Preserves the image.
     Linked,
-    /// As `Linked` but computed and applied in the mid/side domain.
+    /// As `Linked` but computed and applied in the mid/side domain, with the
+    /// peak taken as `|M| + |S|` (= `max(|L|, |R|)`) so the L/R ceiling holds.
     MidSide,
 }
 
@@ -333,17 +337,39 @@ impl Limiter {
             let dry_left = self.delay_left.process(left[index]);
             let dry_right = self.delay_right.process(right[index]);
 
-            // Linked peak → window maximum → smoothed gain.
-            let linked_peak = self.peaks_left[index].max(self.peaks_right[index]);
+            // Linked peak → window maximum → smoothed gain.  The peak must be
+            // the one the *output* L/R will carry.  In M/S, L = M + S and
+            // R = M − S, so max(|L|, |R|) = |M| + |S|: bounding max(|M|, |S|)
+            // alone would let L/R reach twice the threshold.  The sum of the
+            // two true-peaks bounds the L/R true-peak (triangle inequality).
+            let linked_peak = match self.link {
+                ChannelLink::Linked => self.peaks_left[index].max(self.peaks_right[index]),
+                ChannelLink::MidSide => self.peaks_left[index] + self.peaks_right[index],
+            };
             let windowed_peak = self.window.push(linked_peak);
             let gain = self.gain.process(windowed_peak);
             block_min_gain = block_min_gain.min(gain);
 
-            // Apply the single gain, then the ceiling safety net.
-            let out_left = self.clip_left.process(dry_left * gain);
-            let out_right = self.clip_right.process(dry_right * gain);
+            left[index] = dry_left * gain;
+            right[index] = dry_right * gain;
+        }
 
-            // Optional output dither / noise shaping (shadows the above).
+        // Mid/side decode: L = M + S, R = M − S.
+        if self.link == ChannelLink::MidSide {
+            for index in 0..block {
+                let (mid, side) = (left[index], right[index]);
+                left[index] = mid + side;
+                right[index] = mid - side;
+            }
+        }
+
+        // Output stage, always on the decoded L/R: the ceiling safety net
+        // (clipping M and S separately would only bound L/R at 2·ceiling),
+        // then optional dither / noise shaping as the very last step.
+        for index in 0..block {
+            let out_left = self.clip_left.process(left[index]);
+            let out_right = self.clip_right.process(right[index]);
+
             #[cfg(feature = "dither")]
             let (out_left, out_right) = {
                 let left_dithered = match self.dither_left.as_mut() {
@@ -359,15 +385,6 @@ impl Limiter {
 
             left[index] = out_left;
             right[index] = out_right;
-        }
-
-        // Mid/side decode: L = M + S, R = M − S.
-        if self.link == ChannelLink::MidSide {
-            for index in 0..block {
-                let (mid, side) = (left[index], right[index]);
-                left[index] = mid + side;
-                right[index] = mid - side;
-            }
         }
 
         // Publish the block's peak reduction for the GR meter (an empty block
@@ -631,6 +648,100 @@ mod tests {
                 // Mono in → mono out (side is zero, decode gives L == R).
                 assert!((l - r).abs() < 1e-4, "mono symmetry broken: {l} vs {r}");
                 assert!(l.abs() <= 1.05, "output not bounded: {l}");
+            }
+        }
+    }
+
+    /// Generates the input `(L, R)` pair for sample index `n`.
+    type StereoSource = fn(usize) -> (f32, f32);
+
+    /// Stereo test signals that exercise a non-zero side channel: hard-panned
+    /// either way, anti-phase (L = −R, pure side) and uncorrelated.
+    fn wide_stereo_scenarios() -> [(&'static str, StereoSource); 4] {
+        fn tone(n: usize, freq: f32, phase: f32) -> f32 {
+            1.5 * (TAU * freq * n as f32 + phase).sin()
+        }
+        [
+            ("hard-left", |n| (tone(n, 0.05, 0.3), 0.0)),
+            ("hard-right", |n| (0.0, tone(n, 0.05, 0.3))),
+            ("anti-phase", |n| (tone(n, 0.05, 0.3), -tone(n, 0.05, 0.3))),
+            ("uncorrelated", |n| {
+                (tone(n, 0.05, 0.3), tone(n, 0.031, 1.1))
+            }),
+        ]
+    }
+
+    /// Run `make` through `limiter` and return the settled L/R outputs.
+    fn run_stereo(
+        limiter: &mut Limiter,
+        max_block: usize,
+        blocks: usize,
+        make: StereoSource,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let mut out_left = Vec::with_capacity(max_block * blocks);
+        let mut out_right = Vec::with_capacity(max_block * blocks);
+        for start in (0..max_block * blocks).step_by(max_block) {
+            let (mut left, mut right): (Vec<f32>, Vec<f32>) =
+                (start..start + max_block).map(make).unzip();
+            limiter.process_block(&mut left, &mut right);
+            out_left.extend_from_slice(&left);
+            out_right.extend_from_slice(&right);
+        }
+        (out_left, out_right)
+    }
+
+    /// Regression for review M1: M/S mode used to detect and clip on M and S,
+    /// which only bounds L = M + S, R = M − S at **twice** the ceiling (a
+    /// hard-panned 1.5 came out at ≈ 1.78 for a −1 dBFS ceiling).  Every
+    /// wide-stereo signal must now keep the L/R true-peak under the ceiling.
+    #[test]
+    fn mid_side_true_peak_respects_ceiling_on_wide_stereo() {
+        let (factor, max_block, ceiling_db) = (4, 256, -1.0);
+        let ceiling = rt_fft_convolver::db_to_linear(ceiling_db);
+        for (name, make) in wide_stereo_scenarios() {
+            let mut limiter = light_limiter(
+                factor,
+                max_block,
+                ceiling_db,
+                ceiling_db,
+                ChannelLink::MidSide,
+            );
+            let (out_left, out_right) = run_stereo(&mut limiter, max_block, 8, make);
+
+            let mut probe = TruePeakDetector::with_design(factor, max_block, LIGHT.0, LIGHT.1);
+            let mut peaks = vec![0.0f32; max_block];
+            for (channel, output) in [("L", &out_left), ("R", &out_right)] {
+                probe.reset();
+                let mut worst = 0.0f32;
+                for (block_index, chunk) in output.chunks(max_block).enumerate() {
+                    probe.detect_block(chunk, &mut peaks);
+                    if block_index >= 2 {
+                        worst = worst.max(peaks.iter().copied().fold(0.0, f32::max));
+                    }
+                }
+                assert!(
+                    worst <= ceiling * 1.02,
+                    "{name} {channel}: output true-peak {worst} exceeds ceiling {ceiling}"
+                );
+            }
+        }
+    }
+
+    /// The safety clipper must bound the **L/R** samples in M/S mode too —
+    /// here the threshold sits 6 dB above the ceiling, so the clipper alone
+    /// enforces it.  Clipping M and S separately allowed |L| up to 2·ceiling.
+    #[test]
+    fn mid_side_clipper_bounds_left_right_samples() {
+        let (max_block, ceiling_db) = (128, -6.0);
+        let ceiling = rt_fft_convolver::db_to_linear(ceiling_db);
+        for (name, make) in wide_stereo_scenarios() {
+            let mut limiter = light_limiter(4, max_block, 0.0, ceiling_db, ChannelLink::MidSide);
+            let (out_left, out_right) = run_stereo(&mut limiter, max_block, 6, make);
+            for (index, (left, right)) in out_left.iter().zip(&out_right).enumerate() {
+                assert!(
+                    left.abs() <= ceiling + 1e-6 && right.abs() <= ceiling + 1e-6,
+                    "{name}[{index}]: L {left} / R {right} exceed ceiling {ceiling}"
+                );
             }
         }
     }

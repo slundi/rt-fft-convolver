@@ -6,6 +6,8 @@
 //!
 //! - [`output_true_peak_never_exceeds_ceiling`] — the brick-wall guarantee for
 //!   an aliasing-prone signal at every tested oversampling factor.
+//! - [`mid_side_true_peak_never_exceeds_ceiling_on_wide_stereo`] — the same in
+//!   M/S mode for hard-panned / anti-phase material, on both output channels.
 //! - [`sub_threshold_is_bit_identical_to_delayed_dry`] — bypass equivalence.
 //! - [`attack_reaches_target_within_lookahead`] — attack timing, ± 1 sample.
 //! - [`release_returns_to_unity_within_specified_time`] — release timing, ± 10 %.
@@ -74,6 +76,67 @@ fn output_true_peak_never_exceeds_ceiling() {
                 "factor {factor}, ceiling {ceiling_db} dB: output true-peak {worst} \
                  exceeds ceiling {ceiling}"
             );
+        }
+    }
+}
+
+/// The same guarantee in [`ChannelLink::MidSide`] mode for signals with a
+/// strong side component — hard-panned and anti-phase — checked on **both**
+/// output channels (review M1: M/S used to let L/R reach +6 dB over the
+/// ceiling because it only bounded M and S).
+#[test]
+fn mid_side_true_peak_never_exceeds_ceiling_on_wide_stereo() {
+    /// Places a mono sample in the stereo field as `(L, R)`.
+    type Pan = fn(f32) -> (f32, f32);
+
+    const MAX_BLOCK: usize = 512;
+    let hot = |n: usize| 1.9 * (TAU * 0.23 * n as f32 + 0.7).sin();
+    let scenarios: [(&str, Pan); 2] = [
+        ("hard-left", |sample| (sample, 0.0)),
+        ("anti-phase", |sample| (sample, -sample)),
+    ];
+    for factor in [4usize, 8] {
+        for (name, pan) in scenarios {
+            let ceiling_db = -1.0;
+            let mut limiter = Limiter::new(
+                SR,
+                MAX_BLOCK,
+                factor,
+                ceiling_db,
+                ceiling_db,
+                50.0,
+                ReleaseCurve::Exponential,
+                ChannelLink::MidSide,
+            );
+
+            let total = MAX_BLOCK * 12;
+            let mut out_left = Vec::with_capacity(total);
+            let mut out_right = Vec::with_capacity(total);
+            for start in (0..total).step_by(MAX_BLOCK) {
+                let (mut left, mut right): (Vec<f32>, Vec<f32>) =
+                    (start..start + MAX_BLOCK).map(|n| pan(hot(n))).unzip();
+                limiter.process_block(&mut left, &mut right);
+                out_left.extend_from_slice(&left);
+                out_right.extend_from_slice(&right);
+            }
+
+            let ceiling = db_to_linear(ceiling_db);
+            for (channel, output) in [("L", &out_left), ("R", &out_right)] {
+                let mut probe = TruePeakDetector::new(factor, MAX_BLOCK);
+                let mut peaks = vec![0.0f32; MAX_BLOCK];
+                let mut worst = 0.0f32;
+                for (block_index, chunk) in output.chunks(MAX_BLOCK).enumerate() {
+                    probe.detect_block(chunk, &mut peaks);
+                    if block_index >= 3 {
+                        worst = worst.max(peaks.iter().copied().fold(0.0, f32::max));
+                    }
+                }
+                assert!(
+                    worst <= ceiling * 1.02,
+                    "factor {factor}, {name} {channel}: output true-peak {worst} \
+                     exceeds ceiling {ceiling}"
+                );
+            }
         }
     }
 }
