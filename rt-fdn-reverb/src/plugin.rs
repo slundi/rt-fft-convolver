@@ -22,6 +22,7 @@
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
+#[cfg(feature = "gui")]
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use nice_plug::prelude::*;
@@ -33,7 +34,7 @@ use nice_plug_egui::{
     create_egui_editor, widgets,
 };
 use rt_fdn_core::PRESETS;
-use rt_ir_plugin_core::program_to_slot;
+use rt_ir_plugin_core::{CpuMeter, program_to_slot};
 #[cfg(feature = "gui")]
 use rt_ir_plugin_core::{MidiActivity, MidiStatus};
 
@@ -260,8 +261,8 @@ pub struct FdnReverbPlugin {
     params: Arc<FdnReverbParams>,
     engine: Option<ReverbEngine>,
     midi: MidiOverrides,
-    /// CPU load = render time / block budget (`f32` bits), for the editor meter.
-    cpu_meter: Arc<AtomicU32>,
+    /// Render load for the editor meter; timed only while the editor is open.
+    cpu_meter: Arc<CpuMeter>,
     /// Bumped on each recognised MIDI event so the editor LED can blink.
     #[cfg(feature = "gui")]
     midi_counter: Arc<AtomicU32>,
@@ -282,7 +283,7 @@ impl Default for FdnReverbPlugin {
             params: Arc::new(FdnReverbParams::default()),
             engine: None,
             midi: MidiOverrides::default(),
-            cpu_meter: Arc::new(AtomicU32::new(0)),
+            cpu_meter: Arc::new(CpuMeter::new()),
             #[cfg(feature = "gui")]
             midi_counter: Arc::new(AtomicU32::new(0)),
             #[cfg(feature = "gui")]
@@ -448,7 +449,7 @@ const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(640.0, 560.0);
 #[cfg(feature = "gui")]
 pub struct FdnReverbEditor {
     params: Arc<FdnReverbParams>,
-    cpu_meter: Arc<AtomicU32>,
+    cpu_meter: Arc<CpuMeter>,
     midi_counter: Arc<AtomicU32>,
     sample_rate_hz: Arc<AtomicU32>,
     /// Host GUI context for parameter edits; `Some` only while the window is open.
@@ -604,7 +605,7 @@ impl NiceEguiApp for FdnReverbEditor {
             draw_envelope(ui, &state.envelope, PANEL, GRID, ACCENT);
 
             // ── CPU meter ────────────────────────────────────────────
-            let cpu = f32::from_bits(cpu_meter.load(Ordering::Relaxed));
+            let cpu = cpu_meter.load();
             ui.label(format!("CPU {:.1} %", (cpu * 100.0).clamp(0.0, 999.0)));
             ui.separator();
 
@@ -737,6 +738,12 @@ impl Plugin for FdnReverbPlugin {
         let base = self.params.snapshot();
         let snapshot = self.resolve_snapshot(base);
         let num_samples = buffer.samples();
+        let sample_rate = context.transport().sample_rate;
+        // Only the editor reads the CPU meter: don't touch the clock otherwise.
+        #[cfg(feature = "gui")]
+        let editor_open = self.editor_state.is_open();
+        #[cfg(not(feature = "gui"))]
+        let editor_open = false;
 
         // Flush denormals for the whole callback — multi-second tails.
         let _denormal_guard = rt_fdn_core::DenormalGuard::new();
@@ -744,32 +751,26 @@ impl Plugin for FdnReverbPlugin {
         if let Some(engine) = self.engine.as_mut() {
             engine.apply_params(&snapshot);
 
-            let start = std::time::Instant::now();
-            let channels = buffer.as_slice();
-            match channels {
-                [left, right, ..] => {
-                    let n = left.len().min(right.len());
-                    for i in 0..n {
-                        let (out_l, out_r) = engine.process_sample(left[i], right[i]);
-                        left[i] = out_l;
-                        right[i] = out_r;
-                    }
-                }
-                [mono] => {
-                    for sample in mono.iter_mut() {
-                        let (out_l, out_r) = engine.process_sample(*sample, *sample);
-                        *sample = 0.5 * (out_l + out_r);
-                    }
-                }
-                [] => {}
-            }
-            let elapsed = start.elapsed().as_secs_f32();
-
-            // CPU load = render time / block wall-clock budget (read-only meter).
-            let sample_rate = context.transport().sample_rate;
-            let budget = (num_samples as f32 / sample_rate).max(1.0e-9);
             self.cpu_meter
-                .store((elapsed / budget).to_bits(), Ordering::Relaxed);
+                .measure(editor_open, num_samples, sample_rate, || {
+                    match buffer.as_slice() {
+                        [left, right, ..] => {
+                            let n = left.len().min(right.len());
+                            for i in 0..n {
+                                let (out_l, out_r) = engine.process_sample(left[i], right[i]);
+                                left[i] = out_l;
+                                right[i] = out_r;
+                            }
+                        }
+                        [mono] => {
+                            for sample in mono.iter_mut() {
+                                let (out_l, out_r) = engine.process_sample(*sample, *sample);
+                                *sample = 0.5 * (out_l + out_r);
+                            }
+                        }
+                        [] => {}
+                    }
+                });
         }
 
         ProcessStatus::Normal

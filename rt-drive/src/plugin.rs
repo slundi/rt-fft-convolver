@@ -43,7 +43,7 @@ use nice_plug_egui::{
 #[cfg(feature = "gui")]
 use rt_drive_core::PedalModel;
 use rt_drive_core::shipped_pedals;
-use rt_ir_plugin_core::program_to_slot;
+use rt_ir_plugin_core::{CpuMeter, program_to_slot};
 
 use crate::engine::{DriveController, DriveProcessor};
 use crate::params::{BIAS_RANGE, DriveParams, LEVEL_DB_RANGE, OversampleChoice, TONE_DB_RANGE};
@@ -235,9 +235,9 @@ pub struct DrivePlugin {
     last_model: i32,
     last_oversampling: OversampleParam,
 
-    /// Last-block CPU load as a fraction of the block's wall-clock budget,
-    /// `f32.to_bits()` packed — read by the CPU badge.
-    cpu_meter: Arc<AtomicU32>,
+    /// Last-block CPU load as a fraction of the block's wall-clock budget —
+    /// read by the CPU badge, timed only while the editor is open.
+    cpu_meter: Arc<CpuMeter>,
     /// Per-block input peak in dBFS, `f32.to_bits()` packed (editor VU meter).
     input_meter_dbfs: Arc<AtomicU32>,
     /// Per-block output peak in dBFS, `f32.to_bits()` packed (editor VU meter).
@@ -257,7 +257,7 @@ impl Default for DrivePlugin {
             processor: None,
             last_model: 0,
             last_oversampling: OversampleParam::Preset,
-            cpu_meter: Arc::new(AtomicU32::new(0)),
+            cpu_meter: Arc::new(CpuMeter::new()),
             // Prime with silence (−120 dBFS).
             input_meter_dbfs: Arc::new(AtomicU32::new((-120.0f32).to_bits())),
             output_meter_dbfs: Arc::new(AtomicU32::new((-120.0f32).to_bits())),
@@ -347,7 +347,7 @@ const EDITOR_SIZE: LogicalSize<f32> = LogicalSize::new(560.0, 480.0);
 #[cfg(feature = "gui")]
 pub struct DriveEditor {
     params: Arc<DrivePluginParams>,
-    cpu_meter: Arc<AtomicU32>,
+    cpu_meter: Arc<CpuMeter>,
     input_meter: Arc<AtomicU32>,
     output_meter: Arc<AtomicU32>,
     pedals: Vec<PedalModel>,
@@ -418,7 +418,7 @@ impl NiceEguiApp for DriveEditor {
             let factor = pedal
                 .map(|pedal| snapshot.oversampling.factor(pedal.default_oversampling))
                 .unwrap_or(1);
-            let cpu = f32::from_bits(cpu_meter.load(Ordering::Relaxed));
+            let cpu = cpu_meter.load();
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(format!("OS {}", format_oversampling(factor)))
@@ -667,6 +667,12 @@ impl Plugin for DrivePlugin {
         let _denormal_guard = rt_fft_convolver::DenormalGuard::new();
         let snapshot = self.params.snapshot();
         let num_samples = buffer.samples();
+        let sample_rate = context.transport().sample_rate;
+        // Only the editor reads the CPU meter: don't touch the clock otherwise.
+        #[cfg(feature = "gui")]
+        let editor_open = self.editor_state.is_open();
+        #[cfg(not(feature = "gui"))]
+        let editor_open = false;
 
         if let Some(processor) = self.processor.as_mut() {
             // Input peak (pre-render) for the VU meter.
@@ -678,9 +684,10 @@ impl Plugin for DrivePlugin {
             self.input_meter_dbfs
                 .store(input_dbfs.to_bits(), Ordering::Relaxed);
 
-            let start = std::time::Instant::now();
-            processor.process(buffer.as_slice(), &snapshot);
-            let elapsed = start.elapsed().as_secs_f32();
+            self.cpu_meter
+                .measure(editor_open, num_samples, sample_rate, || {
+                    processor.process(buffer.as_slice(), &snapshot);
+                });
 
             // Output peak (post-render) for the VU meter.
             let output_dbfs = buffer
@@ -690,12 +697,6 @@ impl Plugin for DrivePlugin {
                 .fold(SILENCE_DBFS, f32::max);
             self.output_meter_dbfs
                 .store(output_dbfs.to_bits(), Ordering::Relaxed);
-
-            // CPU load = render time / block wall-clock budget.
-            let sample_rate = context.transport().sample_rate;
-            let budget = (num_samples as f32 / sample_rate).max(1.0e-9);
-            self.cpu_meter
-                .store((elapsed / budget).to_bits(), Ordering::Relaxed);
         }
 
         ProcessStatus::Normal

@@ -45,6 +45,7 @@ use nice_plug_egui::{
     EguiEditor, EguiEditorState, EguiNiceSettings, NiceEguiApp, RepaintNotifier,
     create_egui_editor, widgets,
 };
+use rt_ir_plugin_core::CpuMeter;
 
 use crate::engine::{LimiterController, LimiterProcessor};
 use crate::params::{
@@ -265,8 +266,9 @@ pub struct LimiterPlugin {
     input_meter_dbfs: Arc<AtomicU32>,
     /// Per-block output peak in dBFS, `f32.to_bits()` packed.
     output_meter_dbfs: Arc<AtomicU32>,
-    /// Last-block CPU load as a fraction of the block budget, `f32.to_bits()`.
-    cpu_meter: Arc<AtomicU32>,
+    /// Last-block CPU load as a fraction of the block budget, timed only
+    /// while the editor is open.
+    cpu_meter: Arc<CpuMeter>,
     /// Current reported latency in samples (editor readout).
     latency_meter: Arc<AtomicU32>,
     /// Active sample rate in Hz, `f32.to_bits()` packed (editor readout).
@@ -289,7 +291,7 @@ impl Default for LimiterPlugin {
             gr_meter_db: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             input_meter_dbfs: Arc::new(AtomicU32::new(SILENCE_DBFS.to_bits())),
             output_meter_dbfs: Arc::new(AtomicU32::new(SILENCE_DBFS.to_bits())),
-            cpu_meter: Arc::new(AtomicU32::new(0)),
+            cpu_meter: Arc::new(CpuMeter::new()),
             latency_meter: Arc::new(AtomicU32::new(0)),
             sample_rate_meter: Arc::new(AtomicU32::new(48_000.0f32.to_bits())),
             #[cfg(feature = "gui")]
@@ -334,7 +336,7 @@ pub struct LimiterEditor {
     gr_meter: Arc<AtomicU32>,
     input_meter: Arc<AtomicU32>,
     output_meter: Arc<AtomicU32>,
-    cpu_meter: Arc<AtomicU32>,
+    cpu_meter: Arc<CpuMeter>,
     latency_meter: Arc<AtomicU32>,
     sample_rate_meter: Arc<AtomicU32>,
     /// Host GUI context for parameter edits; `Some` only while the window is open.
@@ -514,7 +516,7 @@ impl NiceEguiApp for LimiterEditor {
             ui.separator();
             let latency_samples = latency_meter.load(Ordering::Relaxed) as usize;
             let sample_rate = f32::from_bits(sample_rate_meter.load(Ordering::Relaxed));
-            let cpu = f32::from_bits(cpu_meter.load(Ordering::Relaxed));
+            let cpu = cpu_meter.load();
             ui.horizontal(|ui| {
                 ui.label(format!(
                     "Latency {}",
@@ -671,6 +673,12 @@ impl Plugin for LimiterPlugin {
         let _denormal_guard = rt_fft_convolver::DenormalGuard::new();
         let snapshot = self.params.snapshot();
         let num_samples = buffer.samples();
+        let sample_rate = context.transport().sample_rate;
+        // Only the editor reads the CPU meter: don't touch the clock otherwise.
+        #[cfg(feature = "gui")]
+        let editor_open = self.editor_state.is_open();
+        #[cfg(not(feature = "gui"))]
+        let editor_open = false;
 
         if let Some(processor) = self.processor.as_mut() {
             let input_dbfs = buffer
@@ -681,9 +689,10 @@ impl Plugin for LimiterPlugin {
             self.input_meter_dbfs
                 .store(input_dbfs.to_bits(), Ordering::Relaxed);
 
-            let start = std::time::Instant::now();
-            processor.process(buffer.as_slice(), &snapshot);
-            let elapsed = start.elapsed().as_secs_f32();
+            self.cpu_meter
+                .measure(editor_open, num_samples, sample_rate, || {
+                    processor.process(buffer.as_slice(), &snapshot);
+                });
 
             let output_dbfs = buffer
                 .as_slice()
@@ -694,11 +703,6 @@ impl Plugin for LimiterPlugin {
                 .store(output_dbfs.to_bits(), Ordering::Relaxed);
             self.gr_meter_db
                 .store(processor.gain_reduction_db().to_bits(), Ordering::Relaxed);
-
-            let sample_rate = context.transport().sample_rate;
-            let budget = (num_samples as f32 / sample_rate).max(1.0e-9);
-            self.cpu_meter
-                .store((elapsed / budget).to_bits(), Ordering::Relaxed);
 
             // Report latency (constant per look-ahead / oversampling setting);
             // only when it actually changes to avoid churning the host.
