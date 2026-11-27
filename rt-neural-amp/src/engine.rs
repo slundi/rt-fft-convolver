@@ -119,8 +119,10 @@ impl rt_ir_plugin_core::MonoConvolver for NeuralModelWrapper {
 /// pre-converted to a linear multiplier so the audio thread never touches
 /// `powf`.
 pub struct PreparedNeuralAmp {
-    /// The model wrapper (real model or dry pass-through).
-    wrapper: NeuralModelWrapper,
+    /// The model wrapper (real model or dry pass-through).  On arrival the
+    /// processor swaps it into the crossfader and puts the retired wrapper
+    /// (if any) back here, so the controller's next publishes drop it.
+    wrapper: Option<NeuralModelWrapper>,
     /// Slot trim as a linear multiplier applied to the wet signal.
     trim_gain: f32,
     /// Source slot index (for the processor's read-only reporting).
@@ -137,7 +139,7 @@ impl PreparedNeuralAmp {
     /// Whether the payload is dry (empty / disabled slot).
     #[inline]
     pub fn is_dry(&self) -> bool {
-        self.wrapper.is_dry()
+        self.wrapper.as_ref().is_none_or(NeuralModelWrapper::is_dry)
     }
 }
 
@@ -309,7 +311,7 @@ impl NeuralAmpController {
         let trim_gain = db_to_gain(self.slot_trim_db[slot_index]);
 
         let payload = PreparedNeuralAmp {
-            wrapper,
+            wrapper: Some(wrapper),
             trim_gain,
             slot: slot_index,
         };
@@ -415,31 +417,24 @@ impl NeuralAmpProcessor {
 
     /// Poll the handoff and, if a new model arrived, start a fade to it.
     ///
-    /// Returns the newly-activated slot index (if any) so the plugin can
-    /// mirror it back into an editor-facing param snapshot.
+    /// Returns the newly-activated slot index — only on the first poll after
+    /// a publish, `None` otherwise — so the plugin can mirror it back into an
+    /// editor-facing param snapshot.  Call it every block.
     ///
-    /// **Real-time safe** — the retired wrapper is stashed inside the
-    /// crossfader / triple-buffer and reclaimed by the *producer* later,
-    /// never dropped here.
+    /// **Real-time safe** — the retired wrapper is swapped back into the
+    /// payload slot the incoming one came from.  The handoff recycles that
+    /// payload to the controller, whose next publishes drop it; nothing is
+    /// dropped here.
     #[inline]
     pub fn poll_activation(&mut self) -> Option<usize> {
-        let payload = self.consumer.poll()?;
-        let payload = std::mem::replace(
-            payload,
-            PreparedNeuralAmp {
-                wrapper: NeuralModelWrapper::dry(self.block_size),
-                trim_gain: 1.0,
-                slot: 0,
-            },
-        );
-        let slot = payload.slot;
-        self.trim_gain = payload.trim_gain;
-        // The displaced wrapper is written back into the triple-buffer
-        // slot — it will be dropped by the producer thread.
-        let _retired = self
-            .crossfader
-            .start_fade(payload.wrapper, self.crossfade_samples);
-        Some(slot)
+        // `poll()` would hand back the same buffer every block: act only
+        // when the controller actually published something new.
+        let (payload, changed) = self.consumer.poll_changed();
+        let prepared = payload.filter(|_| changed)?;
+        let incoming = prepared.wrapper.take()?;
+        self.trim_gain = prepared.trim_gain;
+        prepared.wrapper = self.crossfader.start_fade(incoming, self.crossfade_samples);
+        Some(prepared.slot)
     }
 
     /// Render one mono block: `input` → `output`, applying the signal
@@ -611,6 +606,80 @@ mod tests {
         controller.activate(3).expect("activate");
         let activated = processor.poll_activation();
         assert_eq!(activated, Some(3));
+    }
+
+    /// Regression: `poll_activation()` runs every block, and
+    /// used to re-consume the triple-buffer slot each time — so from block 2
+    /// on the model was replaced by a dry placeholder (and later dropped on
+    /// the audio thread).  One activation must yield exactly one switch, and
+    /// the model must stay active for as long as no new slot is published.
+    #[test]
+    fn activation_survives_repeated_polls() {
+        let params = NeuralAmpParams::default();
+        let (mut controller, mut processor) = NeuralAmpController::new(4, 48_000, &params);
+        processor.set_crossfade_ms(0.0);
+        controller
+            .load_slot(3, silent_lstm_model())
+            .expect("load_slot");
+        controller.activate(3).expect("activate");
+
+        let input = [0.5f32; 4];
+        let mut output = [99.0f32; 4];
+        for block in 0..16 {
+            let activated = processor.poll_activation();
+            let expected = if block == 0 { Some(3) } else { None };
+            assert_eq!(activated, expected, "block {block}: poll_activation");
+
+            processor.process(&input, &mut output, &params);
+            // Silent model active → wet path is 0 at mix = 1 (dry would be 0.5).
+            for value in output {
+                assert!(value.abs() < 1e-6, "block {block}: model lost, got {value}");
+            }
+        }
+    }
+
+    /// The retired wrapper goes back into the handoff payload, to
+    /// be dropped by the controller — not dropped on the audio thread.
+    #[test]
+    fn retired_wrapper_is_returned_through_handoff() {
+        let params = NeuralAmpParams::default();
+        let (mut controller, mut processor) = NeuralAmpController::new(4, 48_000, &params);
+        processor.set_crossfade_ms(0.0);
+        controller.load_slot(1, silent_lstm_model()).expect("load");
+        controller.load_slot(2, silent_lstm_model()).expect("load");
+
+        // Instant switch dry → model 1: the crossfader's empty `back` is
+        // handed back, so the payload slot stays empty.
+        controller.activate(1).expect("activate");
+        assert_eq!(processor.poll_activation(), Some(1));
+        let payload = processor.consumer.current().expect("payload");
+        assert!(payload.wrapper.is_none());
+
+        // Model 1 → model 2: the previous `back` (the initial dry wrapper)
+        // is retired into the payload instead of being dropped here.
+        controller.activate(2).expect("activate");
+        assert_eq!(processor.poll_activation(), Some(2));
+        let payload = processor.consumer.current().expect("payload");
+        assert!(
+            payload
+                .wrapper
+                .as_ref()
+                .is_some_and(NeuralModelWrapper::is_dry)
+        );
+
+        // Model 2 → model 1 again: now a real model is retired.
+        controller
+            .load_slot(1, silent_lstm_model())
+            .expect("reload");
+        controller.activate(1).expect("activate");
+        assert_eq!(processor.poll_activation(), Some(1));
+        let payload = processor.consumer.current().expect("payload");
+        assert!(
+            payload
+                .wrapper
+                .as_ref()
+                .is_some_and(|wrapper| !wrapper.is_dry())
+        );
     }
 
     /// An empty slot activation still publishes a payload — the processor
