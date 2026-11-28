@@ -2080,7 +2080,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rt-adaptive"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "nice-plug",
@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "rt-adaptive-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "criterion",
  "realfft",
@@ -2103,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "rt-drive"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "nice-plug",
@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "rt-drive-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "criterion",
  "pulp",
@@ -2127,14 +2127,14 @@ dependencies = [
 
 [[package]]
 name = "rt-fdn-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rt-fft-convolver",
 ]
 
 [[package]]
 name = "rt-fdn-reverb"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "nice-plug",
@@ -2145,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "rt-fft-convolver"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "criterion",
  "hound",
@@ -2157,7 +2157,7 @@ dependencies = [
 
 [[package]]
 name = "rt-ir-cab"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "nice-plug",
@@ -2169,7 +2169,7 @@ dependencies = [
 
 [[package]]
 name = "rt-ir-plugin-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "hound",
  "rt-fft-convolver",
@@ -2178,7 +2178,7 @@ dependencies = [
 
 [[package]]
 name = "rt-ir-reverb"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "nice-plug",
@@ -2190,7 +2190,7 @@ dependencies = [
 
 [[package]]
 name = "rt-limiter"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "nice-plug",
@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "rt-limiter-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rt-drive-core",
  "rt-fft-convolver",
@@ -2210,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "rt-loudness-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "criterion",
  "rt-fft-convolver",
@@ -2219,7 +2219,7 @@ dependencies = [
 
 [[package]]
 name = "rt-loudness-meter"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "nice-plug",
@@ -2231,7 +2231,7 @@ dependencies = [
 
 [[package]]
 name = "rt-multiband"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "nice-plug",
@@ -2243,14 +2243,14 @@ dependencies = [
 
 [[package]]
 name = "rt-multiband-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rt-fft-convolver",
 ]
 
 [[package]]
 name = "rt-neural-amp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "nice-plug",
@@ -2272,7 +2272,7 @@ dependencies = [
 
 [[package]]
 name = "rt-physical"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "nice-plug",
@@ -2282,14 +2282,14 @@ dependencies = [
 
 [[package]]
 name = "rt-physical-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rt-fft-convolver",
 ]
 
 [[package]]
 name = "rt-pitch"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "nice-plug",
@@ -2301,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "rt-pitch-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "criterion",
  "realfft",
@@ -2310,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "rt-spectral"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "nice-plug",
@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "rt-spectral-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "realfft",
  "rt-fft-convolver",
@@ -2331,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "rt-vox"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "nice-plug",
@@ -2344,7 +2344,7 @@ dependencies = [
 
 [[package]]
 name = "rt-vox-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "criterion",
  "realfft",

@@ -1,6 +1,6 @@
 [package]
 name = "rt-ir-plugin-core"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 description = "Shared foundation for the rt-ir-cab and rt-ir-reverb plugins: IR slot bank, lock-free RT handoff, MIDI slot routing, and a parametric equal-power crossfader. Framework-agnostic (no plugin-format dependency)."
