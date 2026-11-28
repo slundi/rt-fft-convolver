@@ -20,6 +20,7 @@ use crate::kernels::Kernels;
 ///
 /// Owns its weight and bias buffers; construct once off-thread, then feed
 /// audio-thread inputs through [`forward`](Self::forward).
+#[derive(Clone)]
 pub struct Dense {
     /// Row-major, shape `[output_size, input_size]`.
     weights: Box<[f32]>,

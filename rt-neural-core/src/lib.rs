@@ -9,8 +9,12 @@
 //! The two supported architectures are:
 //!
 //! - **LSTM** — small, ~1 % CPU, covers NAM and Proteus / GuitarML formats.
-//! - **WaveNet** — dilated causal conv1d stack, higher fidelity for
-//!   high-gain / complex distortion at higher CPU cost.
+//! - **WaveNet** — NAM's layer arrays of dilated causal conv1d layers,
+//!   higher fidelity for high-gain / complex distortion at higher CPU cost.
+//!
+//! Model files are parsed by [`loader`]: [`loader::load_model`] accepts NAM
+//! `.nam` and Proteus / GuitarML `.json` payloads (as bytes) and returns a
+//! ready-to-run [`PreparedModel`].
 //!
 //! Both are exposed through the same [`PreparedModel`] enum with a single
 //! sample-by-sample entry point:
@@ -33,15 +37,17 @@
 //!
 //! # Module layout
 //!
-//! - [`activations`] — LUT-based tanh / sigmoid + branchless ReLU / GELU.
+//! - [`activations`] — LUT-based tanh / sigmoid + branchless ReLU / GELU,
+//!   and the per-layer [`Activation`] selector.
 //! - [`dense`] — dense (matmul + bias) layer.
 //! - [`conv1d`] — causal dilated Conv1D with a ring-buffered input history.
 //! - [`lstm`] — LSTM cell (fused four-gate weights, gate-major layout).
 //! - [`kernels`] — `pulp`-dispatched SIMD kernels backing the layers.
 //! - [`prepared`] — the [`PreparedModel`] enum uniting LSTM and WaveNet.
+//! - [`loader`] — NAM / Proteus model file parsers.
 //! - [`slot_bank`] — an 8-slot bank with lock-free hand-off from the loader
 //!   thread to the audio thread.
-//! - [`error`] — loader / validation errors.
+//! - [`error`] — model validation errors.
 
 #![warn(missing_docs)]
 
@@ -56,10 +62,11 @@ pub mod metadata;
 pub mod prepared;
 pub mod slot_bank;
 
+pub use activations::Activation;
 pub use error::ModelError;
-pub use loader::LoaderError;
+pub use loader::{LoaderError, load_model};
 pub use metadata::{DEFAULT_SWEET_SPOT_DBFS, ModelMetadata};
-pub use prepared::{LstmModel, PreparedModel, WaveNetModel};
+pub use prepared::{LstmModel, PreparedModel, WaveNetLayer, WaveNetLayerArray, WaveNetModel};
 pub use slot_bank::{ModelSlotBank, SLOT_COUNT};
 
 // Re-export DenormalGuard so downstream plugins can pull it from a single

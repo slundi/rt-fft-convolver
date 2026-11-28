@@ -28,6 +28,8 @@ rt-neural-core = { path = "../rt-neural-core" }
 rt-ir-plugin-core = { path = "../rt-ir-plugin-core" }
 # For DenormalGuard on the audio thread.
 rt-fft-convolver = { path = ".." }
+# Error enum for opening model files.
+thiserror = "2"
 
 # nice-plug (the community successor of nih-plug) is heavy; pulled in only for `nih`.
 nice-plug = { version = "0.4.2", optional = true }

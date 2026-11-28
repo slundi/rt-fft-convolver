@@ -9,11 +9,15 @@
 //! The counting allocator is gated **per thread** by an "RT section" flag, so
 //! only the audio-thread calls are audited while `load_slot()` / `activate()`
 //! (which legitimately allocate) run unmeasured between blocks.
+//!
+//! Slot 0 holds a hand-built LSTM, slot 1 a WaveNet loaded from a real
+//! `.nam` file, slot 7 stays empty (dry).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::path::Path;
 
-use rt_neural_amp::{NeuralAmpController, NeuralAmpParams, NeuralAmpProcessor};
+use rt_neural_amp::{NeuralAmpController, NeuralAmpParams, NeuralAmpProcessor, load_model_file};
 use rt_neural_core::PreparedModel;
 use rt_neural_core::lstm::LstmCell;
 use rt_neural_core::prepared::LstmModel;
@@ -108,15 +112,19 @@ fn repeated_polls_and_activations_never_touch_the_heap() {
     let input: Vec<f32> = (0..BLOCK).map(|n| 0.5 * (n as f32 * 0.1).sin()).collect();
     let mut output = vec![0.0f32; BLOCK];
 
+    let wavenet_file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rt-neural-core/tests/fixtures/tiny_wavenet.nam");
+    controller.load_slot(0, lstm_model()).expect("load LSTM");
+    controller
+        .load_slot(1, load_model_file(&wavenet_file).expect("fixture loads"))
+        .expect("load WaveNet");
+
     for index in 0..ACTIVATIONS {
         // Alternate faded and instant switches: both retire a wrapper.
         processor.set_crossfade_ms(if index % 3 == 0 { 0.0 } else { 0.5 });
-        // Off the RT section: activation moves the model out of the bank,
-        // so reload it first; every fourth activation targets an empty slot.
+        // Off the RT section: activation clones the slot's model for the
+        // audio thread; every fourth activation targets the empty slot.
         let slot = if index % 4 == 3 { 7 } else { index % 2 };
-        if slot != 7 {
-            controller.load_slot(slot, lstm_model()).expect("load_slot");
-        }
         controller.activate(slot).expect("activate");
 
         for block in 0..BLOCKS_PER_ACTIVATION {

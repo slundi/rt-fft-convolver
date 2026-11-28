@@ -145,6 +145,18 @@ impl PreparedNeuralAmp {
 
 // ─── Control-thread controller ───────────────────────────────────────────────
 
+/// Editor-facing snapshot of a loaded slot: the file's metadata plus the
+/// facts derived from the weights.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotInfo {
+    /// Provenance / training metadata from the model file.
+    pub metadata: ModelMetadata,
+    /// `"LSTM"` or `"WaveNet"`.
+    pub architecture: &'static str,
+    /// Stored scalar parameters.
+    pub parameter_count: usize,
+}
+
 /// Control-thread side: owns the model bank and hands built models to the
 /// processor through the lock-free [`IrPublisher`].
 pub struct NeuralAmpController {
@@ -191,6 +203,41 @@ impl NeuralAmpController {
     /// heap allocations.
     pub fn load_slot(&mut self, slot_index: usize, model: PreparedModel) -> Result<(), SlotError> {
         self.bank.load(slot_index, model).map_err(map_slot_error)
+    }
+
+    /// Load a model into `slot_index` and, if that slot is the active one,
+    /// re-activate it so the new model is heard right away (crossfaded).
+    /// This is what a file drop / restore uses; [`load_slot`](Self::load_slot)
+    /// only fills the bank.
+    ///
+    /// **Not** real-time safe.
+    pub fn install_model(
+        &mut self,
+        slot_index: usize,
+        model: PreparedModel,
+    ) -> Result<(), SlotError> {
+        self.load_slot(slot_index, model)?;
+        if self.active_slot() == slot_index {
+            self.activate(slot_index)?;
+        }
+        Ok(())
+    }
+
+    /// Index of the slot most recently [`activate`](Self::activate)d.
+    pub fn active_slot(&self) -> usize {
+        self.bank.active_index()
+    }
+
+    /// What the editor shows for `slot_index`, or `None` if it is empty.
+    ///
+    /// **Not** real-time safe (clones the metadata).
+    pub fn slot_info(&self, slot_index: usize) -> Option<SlotInfo> {
+        let model = self.bank.get(slot_index).ok()??;
+        Some(SlotInfo {
+            metadata: model.metadata().clone(),
+            architecture: model.architecture_name(),
+            parameter_count: model.parameter_count(),
+        })
     }
 
     /// Clear `slot_index` — the slot is now empty (dry pass-through).
@@ -265,7 +312,11 @@ impl NeuralAmpController {
     /// it through the handoff.  The audio thread will pick it up at the top
     /// of the next block.
     ///
-    /// **Not** real-time safe (may allocate for the wrapper move).
+    /// The bank keeps its pristine copy of the model; the audio thread gets
+    /// a fresh clone, so re-activating a slot later (slot 1 → 2 → 1)
+    /// replays the same model from its initial state.
+    ///
+    /// **Not** real-time safe (clones the model).
     pub fn activate(&mut self, slot_index: usize) -> Result<(), SlotError> {
         if slot_index >= NUM_SLOTS {
             return Err(SlotError::IndexOutOfRange {
@@ -283,29 +334,16 @@ impl NeuralAmpController {
 
         // Build the payload.  A disabled slot or an empty slot both become
         // a dry pass-through.
-        let enabled = self.slot_enabled[slot_index];
-        let is_loaded = self.bank.is_loaded(slot_index).unwrap_or(false);
-        let wrapper = if enabled && is_loaded {
-            // Move the model out of the bank into the wrapper — the wrapper
-            // owns it until the crossfader hands the retired one back.  When
-            // the caller wants to swap models on a slot, they call
-            // `load_slot` again, which replaces the bank's copy.
-            let model = self.bank.active_mut().map(|slot| {
-                let mut placeholder = PreparedModel::WaveNet(
-                    // Should never leave this closure — but Rust needs an
-                    // initialiser for `std::mem::swap`.  A tiny sentinel is
-                    // fine here.
-                    build_dry_sentinel(),
-                );
-                std::mem::swap(&mut placeholder, slot);
-                placeholder
-            });
-            match model {
-                Some(model) => NeuralModelWrapper::new(model, self.block_size),
-                None => NeuralModelWrapper::dry(self.block_size),
-            }
-        } else {
-            NeuralModelWrapper::dry(self.block_size)
+        let model = self
+            .bank
+            .get(slot_index)
+            .ok()
+            .flatten()
+            .filter(|_| self.slot_enabled[slot_index])
+            .cloned();
+        let wrapper = match model {
+            Some(model) => NeuralModelWrapper::new(model, self.block_size),
+            None => NeuralModelWrapper::dry(self.block_size),
         };
 
         let trim_gain = db_to_gain(self.slot_trim_db[slot_index]);
@@ -318,32 +356,6 @@ impl NeuralAmpController {
         self.publisher.publish(payload);
         Ok(())
     }
-}
-
-/// Build a "dry sentinel" PreparedModel used only as an `std::mem::swap`
-/// placeholder inside [`NeuralAmpController::activate`].
-///
-/// This constructor is intentionally private and produces a **valid**
-/// (though empty) WaveNet model, so if it ever escaped its narrow scope it
-/// would render silence rather than panic or dangle.  See the swap site
-/// for why the placeholder pattern is needed at all.
-fn build_dry_sentinel() -> rt_neural_core::WaveNetModel {
-    use rt_neural_core::WaveNetModel;
-    use rt_neural_core::conv1d::Conv1d;
-    use rt_neural_core::prepared::WaveNetBlock;
-
-    let conv = Conv1d::new(vec![0.0f32; 1], vec![0.0f32; 1], 1, 1, 1, 1)
-        .expect("sentinel conv1d must build");
-    let block = WaveNetBlock::new(conv, vec![0.0f32; 1], vec![0.0f32; 1])
-        .expect("sentinel block must build");
-    WaveNetModel::new(
-        vec![0.0f32; 1],
-        vec![0.0f32; 1],
-        vec![block],
-        vec![0.0f32; 1],
-        0.0,
-    )
-    .expect("sentinel model must build")
 }
 
 /// The `rt-ir-plugin-core::SlotError` variant matches the `rt-neural-core`
@@ -677,10 +689,8 @@ mod tests {
                 .is_some_and(NeuralModelWrapper::is_dry)
         );
 
-        // Model 2 → model 1 again: now a real model is retired.
-        controller
-            .load_slot(1, silent_lstm_model())
-            .expect("reload");
+        // Model 2 → model 1 again (no reload needed — the bank keeps its
+        // copy): now a real model is retired.
         controller.activate(1).expect("activate");
         assert_eq!(processor.poll_activation(), Some(1));
         let payload = processor.consumer.current().expect("payload");
@@ -690,6 +700,97 @@ mod tests {
                 .as_ref()
                 .is_some_and(|wrapper| !wrapper.is_dry())
         );
+    }
+
+    /// Render one block after polling, with an instant (0 ms) crossfade.
+    fn render(processor: &mut NeuralAmpProcessor, params: &NeuralAmpParams) -> [f32; 4] {
+        let _ = processor.poll_activation();
+        let mut output = [99.0f32; 4];
+        processor.process(&[0.5f32; 4], &mut output, params);
+        output
+    }
+
+    /// Regression: activation used to *move* the model out of the bank and
+    /// leave a zero sentinel behind, so going back to a slot (1 → 2 → 1)
+    /// played silence (or rather, the sentinel) instead of the model.
+    #[test]
+    fn reactivating_a_slot_replays_its_model() {
+        let params = NeuralAmpParams::default();
+        let (mut controller, mut processor) = NeuralAmpController::new(4, 48_000, &params);
+        processor.set_crossfade_ms(0.0);
+        controller.load_slot(1, silent_lstm_model()).expect("load");
+
+        for round in 0..3 {
+            controller.activate(1).expect("activate 1");
+            // Silent model → 0 at mix 1 (dry would be 0.5).
+            assert!(
+                render(&mut processor, &params)
+                    .iter()
+                    .all(|value| value.abs() < 1e-6),
+                "round {round}: slot 1 lost its model"
+            );
+            controller.activate(2).expect("activate 2");
+            // Empty slot 2 → dry.
+            assert!(
+                render(&mut processor, &params)
+                    .iter()
+                    .all(|value| (value - 0.5).abs() < 1e-5)
+            );
+        }
+        assert_eq!(controller.slot_architecture(1), Some("LSTM"));
+    }
+
+    /// `install_model` on the active slot republishes it immediately; on
+    /// any other slot it only fills the bank.
+    #[test]
+    fn install_model_republishes_only_the_active_slot() {
+        let params = NeuralAmpParams::default();
+        let (mut controller, mut processor) = NeuralAmpController::new(4, 48_000, &params);
+        processor.set_crossfade_ms(0.0);
+        controller.activate(0).expect("activate");
+        assert_eq!(processor.poll_activation(), Some(0));
+        assert_eq!(controller.active_slot(), 0);
+
+        controller
+            .install_model(3, silent_lstm_model())
+            .expect("install");
+        assert_eq!(processor.poll_activation(), None);
+        assert!(controller.slot_info(3).is_some());
+
+        controller
+            .install_model(0, silent_lstm_model())
+            .expect("install");
+        assert_eq!(processor.poll_activation(), Some(0));
+        assert!(
+            render(&mut processor, &params)
+                .iter()
+                .all(|value| value.abs() < 1e-6)
+        );
+        assert!(
+            controller
+                .install_model(NUM_SLOTS, silent_lstm_model())
+                .is_err()
+        );
+    }
+
+    /// `slot_info` bundles metadata, architecture and parameter count.
+    #[test]
+    fn slot_info_describes_the_loaded_model() {
+        let params = NeuralAmpParams::default();
+        let (mut controller, _processor) = NeuralAmpController::new(4, 48_000, &params);
+        assert!(controller.slot_info(2).is_none());
+        let model = silent_lstm_model();
+        let parameter_count = model.parameter_count();
+        controller.load_slot(2, model).expect("load");
+        assert_eq!(
+            controller.slot_info(2),
+            Some(SlotInfo {
+                metadata: ModelMetadata::default(),
+                architecture: "LSTM",
+                parameter_count,
+            })
+        );
+        assert!(controller.slot_info(NUM_SLOTS).is_none());
     }
 
     /// An empty slot activation still publishes a payload — the processor

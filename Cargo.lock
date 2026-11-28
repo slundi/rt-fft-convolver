@@ -2259,14 +2259,17 @@ dependencies = [
  "rt-fft-convolver",
  "rt-ir-plugin-core",
  "rt-neural-core",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rt-neural-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "pulp",
  "rt-fft-convolver",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

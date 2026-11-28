@@ -40,10 +40,16 @@
 use crate::error::ModelError;
 use crate::kernels::Kernels;
 
+/// Largest receptive field (`(kernel_size - 1) · dilation + 1`, in samples)
+/// a layer may have.  NAM's deepest stock dilation (512, kernel 3) needs
+/// 1025; the cap only stops a malformed model file from sizing a huge ring.
+pub const MAX_RECEPTIVE_FIELD: usize = 1 << 16;
+
 /// Causal, dilated 1-D convolution.
 ///
 /// Streams sample-by-sample: call [`forward`](Self::forward) once per audio
 /// sample with the current input frame (a slice of length `in_channels`).
+#[derive(Clone)]
 pub struct Conv1d {
     /// Weights, layout `[out_channels, kernel_size, in_channels]`.
     weights: Box<[f32]>,
@@ -85,10 +91,23 @@ impl Conv1d {
         kernel_size: usize,
         dilation: usize,
     ) -> Result<Self, ModelError> {
-        if kernel_size == 0 || dilation == 0 {
+        // Receptive field: (kernel_size - 1) · dilation + 1 taps.  Checked so
+        // an untrusted model file cannot overflow it or size a giant ring.
+        let receptive_field = (kernel_size > 0 && dilation > 0)
+            .then(|| (kernel_size - 1).checked_mul(dilation))
+            .flatten()
+            .and_then(|span| span.checked_add(1))
+            .filter(|field| *field <= MAX_RECEPTIVE_FIELD);
+        let Some(receptive_field) = receptive_field else {
             return Err(ModelError::InvalidConv1dConfig {
                 kernel_size,
                 dilation,
+            });
+        };
+        if in_channels == 0 || out_channels == 0 {
+            return Err(ModelError::ZeroChannels {
+                in_channels,
+                out_channels,
             });
         }
         let expected_weights = out_channels * kernel_size * in_channels;
@@ -111,11 +130,9 @@ impl Conv1d {
             });
         }
 
-        // Receptive field: (kernel_size - 1) · dilation + 1 taps, but we
-        // never index beyond `(kernel_size - 1) · dilation` samples in the
+        // We never index beyond `(kernel_size - 1) · dilation` samples in the
         // past — that's the deepest historical tap.  Round *up* to a power
         // of two so ring wrapping is a bitmask.
-        let receptive_field = (kernel_size - 1) * dilation + 1;
         let ring_len = receptive_field.next_power_of_two().max(1);
         let ring = vec![0.0f32; ring_len * in_channels].into_boxed_slice();
 
@@ -326,6 +343,34 @@ mod tests {
         assert!(matches!(
             Conv1d::new(Vec::new(), Vec::new(), 1, 1, 1, 0),
             Err(ModelError::InvalidConv1dConfig { .. }),
+        ));
+    }
+
+    /// A dilation that would overflow the receptive field, or size a ring
+    /// beyond the cap, is refused before anything is allocated.
+    #[test]
+    fn rejects_oversized_receptive_field() {
+        assert!(matches!(
+            Conv1d::new(vec![0.0; 2], vec![0.0], 1, 1, 2, usize::MAX),
+            Err(ModelError::InvalidConv1dConfig { .. }),
+        ));
+        assert!(matches!(
+            Conv1d::new(vec![0.0; 2], vec![0.0], 1, 1, 2, MAX_RECEPTIVE_FIELD),
+            Err(ModelError::InvalidConv1dConfig { .. }),
+        ));
+        assert!(Conv1d::new(vec![0.0; 2], vec![0.0], 1, 1, 2, MAX_RECEPTIVE_FIELD - 1).is_ok());
+    }
+
+    /// Zero channels would divide by zero in the ring indexing.
+    #[test]
+    fn rejects_zero_channels() {
+        assert!(matches!(
+            Conv1d::new(Vec::new(), vec![0.0], 0, 1, 1, 1),
+            Err(ModelError::ZeroChannels { .. }),
+        ));
+        assert!(matches!(
+            Conv1d::new(Vec::new(), Vec::new(), 1, 0, 1, 1),
+            Err(ModelError::ZeroChannels { .. }),
         ));
     }
 }

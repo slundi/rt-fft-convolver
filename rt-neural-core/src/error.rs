@@ -74,12 +74,22 @@ pub enum ModelError {
     },
 
     /// A conv1d layer was configured with a non-positive kernel size or
-    /// dilation.
+    /// dilation, or a receptive field above
+    /// [`MAX_RECEPTIVE_FIELD`](crate::conv1d::MAX_RECEPTIVE_FIELD).
     #[error("conv1d configuration invalid: kernel_size={kernel_size}, dilation={dilation}")]
     InvalidConv1dConfig {
         /// The kernel size that was requested.
         kernel_size: usize,
         /// The dilation factor that was requested.
         dilation: usize,
+    },
+
+    /// A conv1d layer was configured with zero input or output channels.
+    #[error("conv1d needs at least one channel: in={in_channels}, out={out_channels}")]
+    ZeroChannels {
+        /// Input channels requested.
+        in_channels: usize,
+        /// Output channels requested.
+        out_channels: usize,
     },
 }

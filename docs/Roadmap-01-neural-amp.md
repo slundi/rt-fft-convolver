@@ -1,13 +1,5 @@
 # Roadmap: `rt-neural-amp` (Neural Amp Modeling Plugin)
 
-> **⚠️ Status: `rt-neural-amp` cannot load model files yet.**  The NAM /
-> Proteus loader ([Phase 1.5](#phase-15-model-file-loader)) is a stub that
-> returns `LoaderError::NotImplemented`.  The plugin builds, runs and passes
-> audio through dry, but dropping a `.nam` / `.json` file on a slot does not
-> load it.  Everything downstream of the loader (inference, slot bank,
-> crossfade, MIDI, editor) is implemented and tested with programmatically
-> built models.
-
 Real-time neural amp / pedal modelling plugin.  Runs a pre-trained
 inference graph over each audio sample to emulate a specific piece of
 gear (amp head, preamp, distortion pedal).
@@ -102,9 +94,10 @@ None strictly required.  Optional reuse:
   - `PreparedModel::Lstm` — per-layer pre-transposed `w_ih`
     (shape `[4·H, I]`, gate-major) and `w_hh` (shape `[4·H, H]`),
     plus fused biases; ready for the `pulp` matmul kernel.
-  - `PreparedModel::WaveNet` — per-block dilation, channel count,
-    and packed dilated conv1d kernels in `[out, in, k]` layout
-    ready for the SIMD kernel.
+  - `PreparedModel::WaveNet` — NAM's layer arrays: per-layer
+    dilation, channel count, and dilated conv1d kernels repacked from
+    the file's `[out, in, k]` into the tap-major `[out, k, in]` layout
+    the SIMD kernel reads as contiguous rows.
 
   Parsing, transposition, and packing all happen off the audio
   thread.
@@ -135,32 +128,64 @@ Internal crate, not published to crates.io initially.
   - Off-RT load via `nih-plug` background task.
   - Lock-free swap via `arc-swap` or `triple_buffer`.
 
-## Phase 1.5: Model file loader
+## Phase 1.5: Model file loader ✅
 
-**Not started — blocks real-world use.**  `rt_neural_core::loader::load_nam`
-and `load_proteus` are stubs returning `LoaderError::NotImplemented`, so no
-model file can be loaded and the plugin only passes audio through dry.
+`rt_neural_core::loader` parses bytes (`load_model` sniffs the format;
+`load_nam` / `load_proteus` force one); `rt-neural-amp`'s `model_file`
+opens the files.
 
-- [ ] **NAM** (`.nam` JSON) parser → `PreparedModel` (LSTM + WaveNet).
-- [ ] **Proteus / GuitarML** (`.json`) parser → `PreparedModel::Lstm`.
-- [ ] Weight transposition into the gate-major / channel-major layouts
-  (see the Phase 0 loader decision); shapes validated by the
-  `Result`-returning model constructors.
-- [ ] Wire the plugin's `NeuralAmpTask::Load` (drag-and-drop, restored
-  `Model File N` paths) to the parsers, and populate `ModelMetadata`.
-- [ ] Integration tests against reference model files.
-- [ ] Remove the "cannot load model files yet" notices: this roadmap's
-  status banner, the README, the editor notice, and the crate docs.
-  (`rt-neural-core`'s loader tests fail until the docs match the loader.)
+- [x] **NAM** (`.nam` JSON) parser → `PreparedModel` (LSTM + WaveNet).
+  - `WaveNetModel` was rebuilt to NAM's real topology (layer arrays,
+    dilated conv + condition mix-in + activation / gating + 1×1
+    residual, head accumulation, `head_scale`); the Phase 1 model was a
+    linear stand-in that could not represent a NAM file.
+  - LSTM layers start from (and `reset` to) the file's trained `h₀ / c₀`.
+  - Activations: `Tanh`, `Fasttanh` (→ tanh LUT), `Hardtanh`, `ReLU`,
+    `LeakyReLU`, `Sigmoid`, `SiLU`.  Rejected with a clear error:
+    `ConvNet` / `Linear` architectures, a non-null post-`head`,
+    `condition_size ≠ 1`, other activations.
+- [x] **Proteus / GuitarML** (`.json`) parser → `PreparedModel::Lstm`,
+  with `b_ih + b_hh` fused and the `"skip": 1` input residual.
+  Conditioned (knob, `input_size > 1`) and GRU models are rejected.
+- [x] Weight transposition: NAM's fused LSTM `[4H, I+H]` split into
+  `W_ih` / `W_hh`; conv `[out, in, K] → [out, K, in]`.  Counts are
+  checked against the file before anything proportional is allocated
+  (truncated *and* trailing NAM weights are errors; Conv1d caps the
+  receptive field at 2¹⁶ samples), then re-validated by the model
+  constructors.
+- [x] Plugin `NeuralAmpTask::Load` wired: drop → parse off-thread →
+  `install_model` (heard immediately on the active slot) → path persisted
+  only on success.  Persisted `Model File N` paths reload on activation.
+  `ModelMetadata` is populated (NAM `gear_make` + `gear_model` / `name`,
+  `sample_rate`; Proteus falls back to the file stem); the editor shows
+  architecture + parameter count.
+- [x] Activation now **clones** the slot's model for the audio thread
+  (models are `Clone`) instead of moving it out of the bank — before,
+  switching slot 1 → 2 → 1 left slot 1 holding an empty sentinel.
+- [x] Integration tests against reference model files
+  (`rt-neural-core/tests/fixtures`, compared with an independent `f64`
+  forward pass that reads tensors in file order; max error ≈ 4e-6), plus
+  end-to-end file → processor tests in `rt-neural-amp/tests/integration.rs`.
+- [x] Removed the "model files cannot be loaded" notices (roadmap banner,
+  README, editor, crate docs); a loader test keeps them from coming back.
 
-## Phase 2: `rt-neural-amp` plugin ✅ (except model loading — Phase 1.5)
+Follow-ups (not blocking):
+- Reference outputs from NAM's own C++ core / PyTorch on real community
+  captures (Phase 4 integration test) — the current reference is an
+  independent re-implementation of the same semantics.
+- WaveNet inference is per-sample; a full-size NAM "Standard" model costs
+  ≈ 10 k MACs / sample / array.  Block-wise conv evaluation is the
+  performance follow-up.
+- AIDA-X / RTNeural Keras-style JSON (`"layers"` + `"in_shape"`) is not
+  recognised.
+
+## Phase 2: `rt-neural-amp` plugin ✅
 
 - **I/O**:
   - Mono in → mono out (models are inherently mono).
   - Second instance for stereo (host places two on L/R).
 - **Slot controls** (× 8):
-  - `Model File N` (persisted state) — file loader itself is stubbed
-    with `LoaderError::NotImplemented` (Phase 1.5 follow-up).
+  - `Model File N` (persisted state) — loaded by the Phase 1.5 loader.
   - `Slot Enabled N` (bool).
 - **Global controls**:
   - `Current Slot` (int 0–7, automatable).
@@ -177,15 +202,7 @@ model file can be loaded and the plugin only passes audio through dry.
   a % of the audio block deadline (last-block sample count exposed
   via `AtomicU32`; final display widget is Phase 3).
 
-Notes:
-- The **NAM / Proteus JSON loader** is a stub in
-  `rt_neural_core::loader` and returns `LoaderError::NotImplemented`.
-  Wiring the parsers is the next focused chunk (Phase 1.5) before
-  Phase 3.  Everything downstream of the loader — slot bank, hand-off,
-  crossfade, MIDI, CPU meter — is fully functional and exercised by
-  unit tests using programmatically-built models.
-
-## Phase 3: UI ✅ (drag-and-drop waits on the Phase 1.5 loader)
+## Phase 3: UI ✅
 
 - **`nih-plug-egui`** — [decided]: matches the `rt-ir-cab` choice.
   Editor is feature-gated behind `--features gui` so the default
@@ -194,10 +211,8 @@ Notes:
 - **Slot rack**: 8 pads with `Empty` / `Filled` / `Active` /
   `Disabled` visual states (reuses `pad_state` from
   `rt-ir-plugin-core`).  Drag-and-drop dispatches
-  `NeuralAmpTask::Load` (the loader is still stubbed under Phase 1.5,
-  but the drag-drop plumbing is fully wired end-to-end so it starts
-  working the moment the loader lands).  Until then the editor shows a
-  notice that model files cannot be loaded, and the task logs an error.
+  `NeuralAmpTask::Load`; a pad shows `Filled` only once its model
+  actually loaded (a failed file is logged and leaves the slot as it was).
 - **Input meter** with a "sweet spot" indicator.  The band
   defaults to −18 dBFS ±3 dB (community-standard NAM training level)
   and is overridden per-slot by
@@ -205,9 +220,9 @@ Notes:
   level is written to an `AtomicU32<f32-bits>` by the audio thread
   and polled by the editor at frame rate.
 - **Model metadata display**: architecture, parameter count,
-  training sample rate, source gear name, format.  Backed by a new
-  `ModelMetadata` struct in `rt-neural-core` and populated by
-  programmatic constructors today (loader will fill in Phase 1.5).
+  training sample rate, source gear name, format.  Backed by the
+  `ModelMetadata` struct in `rt-neural-core`, populated by the loader,
+  and mirrored to the editor as a `SlotInfo` per slot.
 - **MIDI activity indicator**: LED in the header, green on
   recognised events, red on unrecognised, gray idle.  Reuses
   `MidiActivity` from `rt-ir-plugin-core`.  Right-click on any slot

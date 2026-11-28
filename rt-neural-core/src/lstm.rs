@@ -59,6 +59,11 @@ use crate::error::ModelError;
 ///   [`reset`](Self::reset).
 /// - `pre_activation`: `4·H`-long scratch buffer holding `W_ih · x` in the
 ///   first pass and `W_ih · x + W_hh · h_prev + bias` after the second.
+/// - `initial_hidden`, `initial_cell`: the state [`reset`](Self::reset)
+///   restores.  Zero unless set by
+///   [`with_initial_state`](Self::with_initial_state) — NAM files store a
+///   trained `(h₀, c₀)` per layer.
+#[derive(Clone)]
 pub struct LstmCell {
     /// Input→hidden dense: shape `[4H, I]` weights, `4H` bias.
     ///
@@ -72,6 +77,10 @@ pub struct LstmCell {
     hidden: Box<[f32]>,
     /// Recurrent cell state `c`, length `hidden_size`.
     cell: Box<[f32]>,
+    /// `h` restored by `reset`, length `hidden_size`.
+    initial_hidden: Box<[f32]>,
+    /// `c` restored by `reset`, length `hidden_size`.
+    initial_cell: Box<[f32]>,
 
     /// Scratch buffer for gate pre-activations, length `4 · hidden_size`.
     pre_activation: Box<[f32]>,
@@ -113,11 +122,44 @@ impl LstmCell {
             weights_hh: dense_hh,
             hidden: vec![0.0f32; hidden_size].into_boxed_slice(),
             cell: vec![0.0f32; hidden_size].into_boxed_slice(),
+            initial_hidden: vec![0.0f32; hidden_size].into_boxed_slice(),
+            initial_cell: vec![0.0f32; hidden_size].into_boxed_slice(),
             pre_activation: vec![0.0f32; gate_rows].into_boxed_slice(),
             pre_activation_hh: vec![0.0f32; gate_rows].into_boxed_slice(),
             input_size,
             hidden_size,
         })
+    }
+
+    /// Start from (and [`reset`](Self::reset) to) a trained initial state
+    /// instead of zeros.  Both vectors have length `hidden_size`.
+    ///
+    /// **Not** real-time safe.
+    ///
+    /// # Errors
+    ///
+    /// [`ModelError::WidthMismatch`] if either vector has the wrong length.
+    pub fn with_initial_state(
+        mut self,
+        hidden: Vec<f32>,
+        cell: Vec<f32>,
+    ) -> Result<Self, ModelError> {
+        for (what, state) in [
+            ("LSTM initial hidden state", &hidden),
+            ("LSTM initial cell state", &cell),
+        ] {
+            if state.len() != self.hidden_size {
+                return Err(ModelError::WidthMismatch {
+                    what,
+                    expected: self.hidden_size,
+                    got: state.len(),
+                });
+            }
+        }
+        self.initial_hidden = hidden.into_boxed_slice();
+        self.initial_cell = cell.into_boxed_slice();
+        self.reset();
+        Ok(self)
     }
 
     /// Input width expected per time step.
@@ -132,25 +174,25 @@ impl LstmCell {
         self.hidden_size
     }
 
-    /// Number of stored scalar parameters — the two dense weight blocks
-    /// plus their fused-bias vectors.  Excludes the recurrent `h` / `c`
-    /// state, which is inference-time storage, not a parameter.
+    /// Number of stored scalar parameters — the two weight blocks plus the
+    /// fused bias.  Excludes the always-zero bias of the `W_hh` dense and
+    /// the recurrent `h` / `c` state (initial value included), which is
+    /// inference-time storage, not a parameter.
     #[inline]
     pub fn parameter_count(&self) -> usize {
         self.weights_ih.parameter_count() + self.weights_hh.parameter_count()
+            - self.weights_hh.output_size()
     }
 
-    /// Zero `h` and `c` — call on preset changes or stream restarts.
+    /// Restore `h` and `c` to the initial state (zeros unless set by
+    /// [`with_initial_state`](Self::with_initial_state)) — call on preset
+    /// changes or stream restarts.
     ///
-    /// **Real-time safe** — two contiguous `slice::fill(0.0)` stores.
+    /// **Real-time safe** — two contiguous same-length copies.
     #[inline]
     pub fn reset(&mut self) {
-        for cell_slot in self.hidden.iter_mut() {
-            *cell_slot = 0.0;
-        }
-        for cell_slot in self.cell.iter_mut() {
-            *cell_slot = 0.0;
-        }
+        self.hidden.copy_from_slice(&self.initial_hidden);
+        self.cell.copy_from_slice(&self.initial_cell);
     }
 
     /// Read-only view of the current hidden state (exposed so downstream
@@ -319,6 +361,53 @@ mod tests {
                 cell_b.hidden[index],
             );
         }
+    }
+
+    /// A trained initial state is in place right after construction and is
+    /// what `reset` returns to.
+    #[test]
+    fn initial_state_is_restored_by_reset() -> Result<(), ModelError> {
+        let hidden_size = 2;
+        let cell = LstmCell::new(
+            vec![0.3f32; 4 * hidden_size],
+            vec![0.2f32; 4 * hidden_size * hidden_size],
+            vec![0.0f32; 4 * hidden_size],
+            1,
+            hidden_size,
+        )?
+        .with_initial_state(vec![0.25, -0.5], vec![1.0, 2.0])?;
+        assert_eq!(cell.hidden(), &[0.25, -0.5]);
+
+        let mut cell = cell;
+        for step in 0..8 {
+            cell.process_sample(&[step as f32]);
+        }
+        assert_ne!(cell.hidden(), &[0.25, -0.5]);
+        cell.reset();
+        assert_eq!(cell.hidden(), &[0.25, -0.5]);
+        assert_eq!(&*cell.cell, &[1.0, 2.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn initial_state_length_is_checked() -> Result<(), ModelError> {
+        let build = || LstmCell::new(vec![0.0; 8], vec![0.0; 16], vec![0.0; 8], 1, 2);
+        assert!(matches!(
+            build()?.with_initial_state(vec![0.0; 3], vec![0.0; 2]),
+            Err(ModelError::WidthMismatch {
+                what: "LSTM initial hidden state",
+                expected: 2,
+                got: 3
+            })
+        ));
+        assert!(matches!(
+            build()?.with_initial_state(vec![0.0; 2], vec![0.0; 1]),
+            Err(ModelError::WidthMismatch {
+                what: "LSTM initial cell state",
+                ..
+            })
+        ));
+        Ok(())
     }
 
     /// The rejected `hidden_size = 0` case surfaces a clear error.

@@ -130,6 +130,62 @@ pub fn gelu(input: f32) -> f32 {
     0.5 * input * (1.0 + tanh(SQRT_2_OVER_PI * (input + COEFF * cubed)))
 }
 
+/// Negative-side slope of [`Activation::LeakyRelu`] — PyTorch's
+/// `nn.LeakyReLU` default, which NAM trains with.
+pub const LEAKY_RELU_SLOPE: f32 = 0.01;
+
+/// Element-wise non-linearity selected per WaveNet layer by the model file.
+///
+/// Dispatched with one `match` per element; every arm is branch-light and
+/// allocation-free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activation {
+    /// [`tanh`] (NAM's `"Tanh"` and `"Fasttanh"`).
+    Tanh,
+    /// `clamp(x, -1, 1)` (NAM's `"Hardtanh"`).
+    Hardtanh,
+    /// [`relu`].
+    Relu,
+    /// `x` for `x ≥ 0`, else `LEAKY_RELU_SLOPE · x`.
+    LeakyRelu,
+    /// [`sigmoid`].
+    Sigmoid,
+    /// `x · sigmoid(x)` (a.k.a. swish).
+    Silu,
+    /// [`gelu`].
+    Gelu,
+}
+
+impl Activation {
+    /// Apply the non-linearity to one value.
+    #[inline(always)]
+    pub fn apply(self, input: f32) -> f32 {
+        match self {
+            Activation::Tanh => tanh(input),
+            Activation::Hardtanh => input.clamp(-1.0, 1.0),
+            Activation::Relu => relu(input),
+            Activation::LeakyRelu => {
+                if input >= 0.0 {
+                    input
+                } else {
+                    LEAKY_RELU_SLOPE * input
+                }
+            }
+            Activation::Sigmoid => sigmoid(input),
+            Activation::Silu => input * sigmoid(input),
+            Activation::Gelu => gelu(input),
+        }
+    }
+
+    /// Apply the non-linearity in place over a slice.
+    #[inline]
+    pub fn apply_slice(self, values: &mut [f32]) {
+        for value in values.iter_mut() {
+            *value = self.apply(*value);
+        }
+    }
+}
+
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -196,6 +252,25 @@ mod tests {
         assert_eq!(relu(0.0), 0.0);
         assert_eq!(relu(-0.5), 0.0);
         assert_eq!(relu(f32::NEG_INFINITY), 0.0);
+    }
+
+    /// Each `Activation` variant dispatches to the matching curve.
+    #[test]
+    fn activation_enum_dispatches_each_curve() {
+        let input = -0.5f32;
+        assert_eq!(Activation::Tanh.apply(input), tanh(input));
+        assert_eq!(Activation::Hardtanh.apply(-3.0), -1.0);
+        assert_eq!(Activation::Hardtanh.apply(0.25), 0.25);
+        assert_eq!(Activation::Relu.apply(input), 0.0);
+        assert_eq!(Activation::LeakyRelu.apply(input), -0.005);
+        assert_eq!(Activation::LeakyRelu.apply(2.0), 2.0);
+        assert_eq!(Activation::Sigmoid.apply(input), sigmoid(input));
+        assert_eq!(Activation::Silu.apply(input), input * sigmoid(input));
+        assert_eq!(Activation::Gelu.apply(input), gelu(input));
+
+        let mut values = [-2.0f32, 0.5];
+        Activation::Hardtanh.apply_slice(&mut values);
+        assert_eq!(values, [-1.0, 0.5]);
     }
 
     /// GELU approximation is close to the analytic curve within 5e-3

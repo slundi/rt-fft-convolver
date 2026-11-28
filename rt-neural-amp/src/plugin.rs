@@ -14,22 +14,20 @@
 //! - `process()` only polls the lock-free handoff for freshly-published
 //!   models, applies the smoothed parameters, and renders — allocation-free.
 //!
-//! # Status: no model files yet
+//! # Model files
 //!
-//! **The plugin cannot load model files yet.**  The NAM / Proteus JSON
-//! loader is stubbed in [`rt_neural_core::loader`] (Phase 1.5).  Dropping a
-//! file on a slot pad logs an error and leaves the slot empty (dry
-//! passthrough); the editor shows a notice saying so.  Slots can only be
-//! filled programmatically via
-//! [`load_slot`](NeuralAmpController::load_slot) with a pre-built
-//! [`PreparedModel`](rt_neural_core::PreparedModel), as the tests do.
+//! Dropping a NAM `.nam` / Proteus `.json` file on a slot pad dispatches
+//! [`NeuralAmpTask::Load`]: the background executor reads and parses it
+//! ([`load_model_file`]), installs it in the slot, and only then records
+//! the path in the persisted `model_paths` state.  On activation every
+//! persisted path is loaded again.  A file that fails to load is logged
+//! and leaves the slot as it was.
 //!
 //! # Known follow-ups
 //!
-//! - Phase 1.5: the NAM / Proteus parsers.
 //! - Phase 4: `lv2lint` / `clap-validator` / `pluginval` host validation.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -46,10 +44,13 @@ use rt_ir_plugin_core::SlotEvent;
 #[cfg(feature = "gui")]
 use rt_ir_plugin_core::{MidiActivity, MidiStatus, PadState, pad_state};
 #[cfg(feature = "gui")]
-use rt_neural_core::{DEFAULT_SWEET_SPOT_DBFS, ModelMetadata};
+use rt_neural_core::DEFAULT_SWEET_SPOT_DBFS;
 
 use crate::block::MonoBlockAdapter;
 use crate::engine::NeuralAmpController;
+#[cfg(feature = "gui")]
+use crate::engine::SlotInfo;
+use crate::model_file::load_model_file;
 use crate::params::{
     CROSSFADE_MS_RANGE, GAIN_DB_RANGE, MODEL_TRIM_DB_RANGE, NUM_SLOTS, NeuralAmpParams,
 };
@@ -247,10 +248,11 @@ pub struct NeuralAmpPlugin {
     /// `Current Slot`.  The audio thread captures the next MidiCC event
     /// while this flag is set and clears it.
     learning: Arc<AtomicBool>,
-    /// Editor-side mirror of the per-slot [`ModelMetadata`], populated by
-    /// the background task executor after a load.
+    /// Editor-side mirror of what each slot holds (`None` = empty),
+    /// refreshed by the background task executor after a load and on
+    /// activation.
     #[cfg(feature = "gui")]
-    metadata_mirror: Arc<Mutex<Vec<Option<ModelMetadata>>>>,
+    metadata_mirror: SlotMirror,
 
     /// Editor window size / open flag.  Not persisted: nice-plug leaves the
     /// window size to the host.
@@ -276,6 +278,50 @@ impl Default for NeuralAmpPlugin {
             metadata_mirror: Arc::new(Mutex::new(vec![None; NUM_SLOTS])),
             #[cfg(feature = "gui")]
             editor_state: EguiEditorState::from_size(EDITOR_SIZE, 1.0),
+        }
+    }
+}
+
+/// Per-slot [`SlotInfo`] shared between the task executor and the editor.
+#[cfg(feature = "gui")]
+type SlotMirror = Arc<Mutex<Vec<Option<SlotInfo>>>>;
+
+/// Copy the controller's view of `slot` into the editor mirror.
+#[cfg(feature = "gui")]
+fn refresh_mirror(mirror: &SlotMirror, controller: &NeuralAmpController, slot: usize) {
+    if let Ok(mut mirror) = mirror.lock()
+        && let Some(cell) = mirror.get_mut(slot)
+    {
+        *cell = controller.slot_info(slot);
+    }
+}
+
+/// Load the file at `path` into `slot`.  `install` re-activates the slot
+/// if it is the active one (a live drop); restore-on-activate only fills
+/// the bank.  Failures are logged; the slot keeps its previous model.
+fn load_into_slot(
+    controller: &mut NeuralAmpController,
+    slot: usize,
+    path: &Path,
+    install: bool,
+) -> bool {
+    let model = match load_model_file(path) {
+        Ok(model) => model,
+        Err(error) => {
+            nice_error!("slot {slot}: {error}");
+            return false;
+        }
+    };
+    let result = if install {
+        controller.install_model(slot, model)
+    } else {
+        controller.load_slot(slot, model)
+    };
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            nice_error!("slot {slot}: {error}");
+            false
         }
     }
 }
@@ -327,7 +373,7 @@ pub struct NeuralAmpEditor {
     midi_counter: Arc<AtomicU32>,
     input_meter: Arc<AtomicU32>,
     learning: Arc<AtomicBool>,
-    metadata_mirror: Arc<Mutex<Vec<Option<ModelMetadata>>>>,
+    metadata_mirror: SlotMirror,
     executor: AsyncExecutor<NeuralAmpPlugin>,
     /// Host GUI context for parameter edits; `Some` only while the window is open.
     gui_context: Option<GuiContext>,
@@ -410,10 +456,16 @@ impl NiceEguiApp for NeuralAmpEditor {
 
             // ── Slot rack: 8 pads with drag-drop + right-click learn.
             let current_slot = params.current_slot.value();
+            // What each slot actually holds — a persisted path whose file
+            // failed to load does not count as loaded.
+            let slot_infos: Vec<Option<SlotInfo>> = metadata_mirror
+                .lock()
+                .map(|mirror| mirror.clone())
+                .unwrap_or_default();
             let mut pad_rects = [egui::Rect::NOTHING; NUM_SLOTS];
             ui.horizontal(|ui| {
                 for (slot_index, rect) in pad_rects.iter_mut().enumerate() {
-                    let loaded = params.model_paths.lock()[slot_index].is_some();
+                    let loaded = slot_infos.get(slot_index).is_some_and(Option::is_some);
                     let enabled = params.slots[slot_index].enabled.value();
                     let visual_state =
                         pad_state(loaded, enabled, slot_index as i32 == current_slot);
@@ -436,6 +488,7 @@ impl NiceEguiApp for NeuralAmpEditor {
             });
 
             // ── Drag-and-drop a file onto a pad → load that slot ──
+            // The background task records the path once the load succeeds.
             let dropped_files = ui.ctx().input(|input| input.raw.dropped_files.clone());
             if !dropped_files.is_empty()
                 && let Some(cursor) = ui.ctx().input(|input| input.pointer.hover_pos())
@@ -443,8 +496,6 @@ impl NiceEguiApp for NeuralAmpEditor {
             {
                 for file in dropped_files {
                     let path = file.path().to_path_buf();
-                    params.model_paths.lock()[target_slot] =
-                        Some(path.to_string_lossy().into_owned());
                     executor.execute_background(NeuralAmpTask::Load {
                         slot: target_slot,
                         path,
@@ -454,13 +505,6 @@ impl NiceEguiApp for NeuralAmpEditor {
                     setter.end_set_parameter(&params.current_slot);
                 }
             }
-            // The NAM / Proteus parsers are not implemented yet (Phase 1.5):
-            // say so rather than let drops vanish silently.
-            ui.colored_label(
-                egui::Color32::from_rgb(0xe0, 0xb0, 0x40),
-                "Model file loading is not available yet (NAM / Proteus loader \
-                 pending) — dropped files are not loaded.",
-            );
             ui.separator();
 
             // ── Input meter with sweet-spot band ──────────────────
@@ -472,15 +516,12 @@ impl NiceEguiApp for NeuralAmpEditor {
 
                 // Sweet-spot band: default -18 dBFS, overridable per
                 // the currently active slot's ModelMetadata.
-                let sweet_dbfs = metadata_mirror
-                    .lock()
-                    .ok()
-                    .and_then(|mirror| {
-                        mirror.get(current_slot as usize).and_then(|slot_meta| {
-                            slot_meta.as_ref().map(ModelMetadata::sweet_spot_dbfs)
-                        })
-                    })
-                    .unwrap_or(DEFAULT_SWEET_SPOT_DBFS);
+                let sweet_dbfs = slot_infos
+                    .get(current_slot as usize)
+                    .and_then(Option::as_ref)
+                    .map_or(DEFAULT_SWEET_SPOT_DBFS, |info| {
+                        info.metadata.sweet_spot_dbfs()
+                    });
 
                 // Map dBFS ∈ [-60, 0] → [0, 1] normalised meter x.
                 let normalise = |dbfs: f32| ((dbfs + 60.0) / 60.0).clamp(0.0, 1.0);
@@ -521,11 +562,7 @@ impl NiceEguiApp for NeuralAmpEditor {
             });
 
             // ── Model metadata panel ──────────────────────────────
-            let metadata_snapshot = metadata_mirror
-                .lock()
-                .ok()
-                .and_then(|mirror| mirror.get(current_slot as usize).cloned())
-                .flatten();
+            let slot_snapshot = slot_infos.get(current_slot as usize).cloned().flatten();
             ui.group(|ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
@@ -535,7 +572,7 @@ impl NiceEguiApp for NeuralAmpEditor {
                     .num_columns(2)
                     .show(ui, |ui| {
                         let (arch, params_text, sr_text, gear, format_name) =
-                            match metadata_snapshot.as_ref() {
+                            match slot_snapshot.as_ref() {
                                 None => (
                                     "—".to_string(),
                                     "—".to_string(),
@@ -543,15 +580,13 @@ impl NiceEguiApp for NeuralAmpEditor {
                                     "empty slot".to_string(),
                                     "—".to_string(),
                                 ),
-                                Some(meta) => (
-                                    // Architecture / parameter count come from the
-                                    // controller's `slot_architecture` / `slot_parameter_count`
-                                    // (populated by the loader task); we surface the
-                                    // metadata fields here.
-                                    meta.format_name
-                                        .clone()
-                                        .unwrap_or_else(|| "unknown arch".into()),
-                                    "—".into(),
+                                Some(SlotInfo {
+                                    metadata: meta,
+                                    architecture,
+                                    parameter_count,
+                                }) => (
+                                    (*architecture).to_string(),
+                                    parameter_count.to_string(),
                                     meta.training_sample_rate
                                         .map(|hz| format!("{hz} Hz"))
                                         .unwrap_or_else(|| "unknown".into()),
@@ -662,6 +697,7 @@ impl Plugin for NeuralAmpPlugin {
 
     fn task_executor(&mut self) -> TaskExecutor<Self> {
         let controller = self.controller.clone();
+        let params = self.params.clone();
         #[cfg(feature = "gui")]
         let metadata_mirror = self.metadata_mirror.clone();
         Box::new(move |task| {
@@ -670,26 +706,17 @@ impl Plugin for NeuralAmpPlugin {
                 return;
             };
             match task {
-                NeuralAmpTask::Load { slot, path: _ } => {
-                    // Phase 1.5 will invoke `rt_neural_core::loader::load_nam`
-                    // (or `load_proteus`) on the file bytes and hand the
-                    // resulting `PreparedModel` to `controller.load_slot`.
-                    // Until then we log a clear diagnostic and leave the
-                    // slot untouched — the plugin still passes audio through
-                    // dry, and the metadata mirror keeps its existing
-                    // "unknown" entry for the target slot.
-                    nice_error!(
-                        "cannot load model files yet (NAM / Proteus loader is \
-                         Phase 1.5); slot {slot} left unchanged"
-                    );
-                    #[cfg(feature = "gui")]
+                NeuralAmpTask::Load { slot, path } => {
+                    // Parse off the audio thread; heard immediately if
+                    // `slot` is the active one.  Only a successful load is
+                    // persisted, so a bad file never replaces a good path.
+                    if load_into_slot(controller, slot, &path, true)
+                        && let Some(cell) = params.model_paths.lock().get_mut(slot)
                     {
-                        if let Ok(mut mirror) = metadata_mirror.lock()
-                            && let Some(cell) = mirror.get_mut(slot)
-                        {
-                            *cell = controller.slot_metadata(slot);
-                        }
+                        *cell = Some(path.to_string_lossy().into_owned());
                     }
+                    #[cfg(feature = "gui")]
+                    refresh_mirror(&metadata_mirror, controller, slot);
                 }
                 NeuralAmpTask::Activate(slot) => {
                     if let Err(error) = controller.activate(slot) {
@@ -732,9 +759,24 @@ impl Plugin for NeuralAmpPlugin {
         // Restore the learned MIDI CC.
         controller.set_learn_cc(*self.params.learn_cc.lock());
 
+        // Reload the persisted model files.  `activate` runs off the audio
+        // thread, so parsing here is allowed.  A file that no longer loads
+        // keeps its path (the drive may just be unmounted) but leaves the
+        // slot empty.
+        let model_paths = self.params.model_paths.lock().clone();
+        for (slot_index, path) in model_paths.iter().enumerate().take(NUM_SLOTS) {
+            if let Some(path) = path {
+                load_into_slot(&mut controller, slot_index, Path::new(path), false);
+            }
+        }
+        #[cfg(feature = "gui")]
+        for slot_index in 0..NUM_SLOTS {
+            refresh_mirror(&self.metadata_mirror, &controller, slot_index);
+        }
+
         // Activate the current slot so the audio thread has a payload ready.
-        // Even with no model loaded yet, this publishes a dry wrapper so the
-        // plugin still passes audio through.
+        // With no model loaded, this publishes a dry wrapper so the plugin
+        // still passes audio through.
         let current_slot = self.params.current_slot.value() as usize;
         let _ = controller.activate(current_slot);
 

@@ -18,8 +18,8 @@
 //!
 //! # How it flows
 //!
-//! Metadata is populated by the (Phase-1.5) NAM / Proteus loader from the
-//! JSON header, attached to the model via
+//! Metadata is populated by the NAM / Proteus [`loader`](crate::loader)
+//! from the JSON header, attached to the model via
 //! [`LstmModel::with_metadata`](crate::prepared::LstmModel::with_metadata)
 //! / [`WaveNetModel::with_metadata`](crate::prepared::WaveNetModel::with_metadata),
 //! and displayed by the plugin editor.  Programmatic constructors (used
